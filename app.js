@@ -37,8 +37,12 @@ const orderOf = p => S.orders.find(o => o.id === p.order_id);
 const packsOf = o => S.packages.filter(p => p.order_id === o.id).sort((a, b) => a.created_at < b.created_at ? -1 : 1);
 const names = () => [...new Set([...S.members.map(m => m.name), ...S.orders.map(o => o.buyer)].filter(Boolean))];
 const due = p => p.track_date || p.est_to || p.est_from;
-const gap = o => o && !o.mismatch_note ? P.mismatch(o) : null;
-const NEED = { payment: 'how it was paid', items: 'what you bought', date: 'the purchase date' };
+// Only orders from this date on are flagged for missing details. Older ones are kept as they are.
+const FLAG_FROM = '2026-12-01';
+const flaggable = o => { const p = (o.packages || packsOf(o))[0], d = o.purchase_date || (p && (p.est_to || p.received_at)); return d ? d >= FLAG_FROM : o.source !== 'reminders'; };
+const needs = o => o && flaggable(o) ? o.todo || [] : [];
+const gap = o => o && !o.mismatch_note && flaggable(o) ? P.mismatch(o) : null;
+const NEED = { payment: 'how it was paid', items: 'what you bought', date: 'the purchase date', check: 'a quick check, because little could be read from it' };
 
 const O_COLS = ['store', 'order_number', 'purchase_date', 'total', 'payments', 'charges', 'mismatch_note', 'title', 'items', 'seller', 'buyer', 'ship_by', 'flag', 'refund_amount', 'return_by', 'notes', 'todo', 'source'];
 const P_COLS = ['order_id', 'label', 'carrier', 'tracking', 'est_from', 'est_to', 'track_date', 'track_deadline', 'status', 'last_event', 'last_event_at', 'received_at'];
@@ -98,7 +102,7 @@ function packRow(p) {
   if (p.status === 'out') tags.push(['good', 'Out for delivery']);
   else if (p.status === 'ordered' && d && !p.why) tags.push(['', 'Not shipped yet']);
   if (p.track_deadline && p.track_date && !p.why) tags.push(['', 'by ' + day(p.track_date)]);
-  if (o && (o.todo || []).length) tags.push(['warn', 'Needs details']);
+  if (needs(o).length) tags.push(['warn', 'Needs details']);
   if (gap(o)) tags.push(['warn', 'Off by ' + usd(Math.abs(gap(o).off))]);
   const meta = [o ? o.store : p.carrier, o && o.buyer, sib.length > 1 ? `package ${sib.findIndex(x => x.id === p.id) + 1} of ${sib.length}` : '', o && p.carrier].filter(Boolean).join(' · ');
   const change = p.track_date && p.est_to && p.track_date !== p.est_to ? `Store said ${day(p.est_to)}` : '';
@@ -125,7 +129,7 @@ function found() {
   const words = S.q.toLowerCase().split(/\s+/).filter(Boolean);
   return S.orders.filter(o => {
     if (S.store && o.store !== S.store) return false;
-    if (S.status === 'details') { if (!(o.todo || []).length && !gap(o)) return false; }
+    if (S.status === 'details') { if (!needs(o).length && !gap(o)) return false; }
     else if (S.status && orderState(o) !== S.status) return false;
     if (!words.length) return true;
     const hay = [o.store, o.order_number, o.title, o.items, o.seller, o.buyer, o.notes, o.total, full(o.purchase_date), o.purchase_date, ...(o.payments || []).map(p => p.method + ' ' + p.amount + ' ' + (p.last4 || '')), ...packsOf(o).map(p => p.tracking + ' ' + p.label)].join(' ').toLowerCase();
@@ -137,7 +141,7 @@ function results() {
   return `<p class="muted small">${f.length} order${f.length === 1 ? '' : 's'} · ${usd(sum)}</p>` + (f.length ? `<div class="list">${f.slice(0, S.more).map(o => {
     const st = STATE[orderState(o)];
     return `<div class="row"><button class="open" data-open="${o.id}"><div class="t">${esc(o.title || o.store + ' order')}</div><div class="m">${esc([o.store, full(o.purchase_date), o.buyer].filter(Boolean).join(' · '))}</div>
-      <div class="tags"><span class="tag ${st[0]}">${st[1]}</span>${(o.todo || []).length ? '<span class="tag warn">Needs details</span>' : ''}${gap(o) ? `<span class="tag warn">Off by ${usd(Math.abs(gap(o).off))}</span>` : ''}</div></button><span class="amt">${usd(o.total)}</span></div>`;
+      <div class="tags"><span class="tag ${st[0]}">${st[1]}</span>${needs(o).length ? '<span class="tag warn">Needs details</span>' : ''}${gap(o) ? `<span class="tag warn">Off by ${usd(Math.abs(gap(o).off))}</span>` : ''}</div></button><span class="amt">${usd(o.total)}</span></div>`;
   }).join('')}</div>${f.length > S.more ? '<div class="acts"><button class="btn" data-act="more">Show more</button></div>' : ''}` : '<p class="empty">No orders match.</p>');
 }
 function vAll() {
@@ -201,7 +205,7 @@ const packBox = (p, i, n) => `<fieldset class="pk" data-id="${p.id || ''}"><lege
   <label>Status<select name="status">${[['ordered', 'Not shipped yet'], ['shipped', 'On the way'], ['out', 'Out for delivery'], ['delivered', 'Delivered']].map(([k, v]) => `<option value="${k}" ${p.status === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label><label>Received on<input type="date" name="received_at" value="${esc(p.received_at)}"></label></div></fieldset>`;
 
 function editSheet(o, id, source, why) {
-  const isNew = !id, packs = (isNew ? (o.packages && o.packages.length ? o.packages : [P.pack({})]) : packsOf(o)), todo = (o.todo || []).map(k => NEED[k]).filter(Boolean), g = gap(o);
+  const isNew = !id, packs = (isNew ? (o.packages && o.packages.length ? o.packages : [P.pack({})]) : packsOf(o)), todo = needs(o).map(k => NEED[k]).filter(Boolean), g = gap(o);
   const buyer = o.buyer || (isNew ? S.me.name : '');
   openSheet(isNew ? 'Check and save' : 'Edit order', `${why ? `<div class="note info">${esc(why)}</div>` : ''}${todo.length ? `<div class="note">Still needs ${esc(todo.join(' and '))}.</div>` : ''}
   <form id="of"><div class="two"><label>Store<input name="store" list="stores" required value="${esc(o.store)}"></label><label>Order number<input name="order_number" autocomplete="off" value="${esc(o.order_number)}"></label>
@@ -224,7 +228,7 @@ function editSheet(o, id, source, why) {
     v.total = num(f.elements.total.value); v.refund_amount = num(f.elements.refund_amount.value);
     v.payments = $$('.pay', f).map(r => ({ method: $('[name=pm]', r).value.trim() || 'Card', amount: num($('[name=pa]', r).value), last4: $('[name=p4]', r).value.trim() || undefined })).filter(x => x.amount != null);
     v.charges = o.charges || []; v.mismatch_note = f.elements.mismatch_note ? f.elements.mismatch_note.value.trim() : o.mismatch_note || null;
-    v.todo = (o.todo || []).filter(k => k === 'payment' ? !(v.payments.length && v.total != null) : k === 'items' ? v.items === (o.items || '') && v.title === (o.title || '') : k === 'date' ? !v.purchase_date : true);
+    v.todo = (o.todo || []).filter(k => k === 'payment' ? !(v.payments.length && v.total != null) : k === 'items' ? v.items === (o.items || '') && v.title === (o.title || '') : k === 'date' ? !v.purchase_date : k !== 'check');
     const ps = $$('.pk', f).map((r, i) => {
       const val = k => { const e = $(`[name=${k}]`, r); return e ? e.value.trim() : undefined; }, was = packs[i] || {};
       const tr = (val('tracking') || '').replace(/\s/g, '').toUpperCase(), td = val('track_date');
@@ -244,7 +248,7 @@ const gapText = g => g.kind === 'charges' ? `The lines on the receipt add up to 
 
 function viewSheet(id) {
   const o = S.orders.find(x => x.id === id); if (!o) return;
-  const g = gap(o), todo = (o.todo || []).map(k => NEED[k]).filter(Boolean), dl = (k, v) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '';
+  const g = gap(o), todo = needs(o).map(k => NEED[k]).filter(Boolean), dl = (k, v) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '';
   openSheet(o.title || o.store + ' order', `${todo.length ? `<div class="note">Still needs ${esc(todo.join(' and '))}. Tap Edit to add it.</div>` : ''}
     ${g ? `<div class="note">${esc(gapText(g))}<label>What explains it?<input id="gapnote" placeholder="Discount the email left out"></label><div class="acts" style="margin-bottom:0"><button class="btn" data-act="cleargap" data-id="${o.id}">Clear warning</button></div></div>` : ''}
     <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${o.flag ? dl('Status', STATE[o.flag][1]) : ''}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>
@@ -317,7 +321,8 @@ function remCheck() {
   for (const o of good) { const k = key(o); if (seen.has(k) || (!o.order_number && loose.has(k))) dup++; else seen.set(k, o); }
   remGood = [...seen.values()]; const have = remGood.filter(findSame).length;
   $('#remout').innerHTML = good.length || bad.length ? `<div class="note info">${remGood.length - have} new, ${have} you already have, ${dup} repeats skipped, ${bad.length} not recognized.</div>
-    ${remGood[0] ? `<p class="small muted">First one: ${esc([remGood[0].store, remGood[0].order_number || 'no order number', full(remGood[0].purchase_date), usd(remGood[0].total), remGood[0].title].filter(Boolean).join(' · '))}</p>` : ''}
+    ${remGood.filter(o => needs(o).length).length ? `<p class="small">${remGood.filter(o => needs(o).length).length} from December 2026 or later will be marked "Needs details". Older ones are imported as they are.</p>` : ''}
+    ${remGood.length ? `<div class="list">${remGood.slice(0, 8).map(o => `<div class="row"><div class="open"><div class="t">${esc(o.title)}</div><div class="m">${esc([o.store, o.order_number || 'no order number', full(o.purchase_date) || 'no purchase date', usd(o.total) || 'no price'].join(' · '))}</div></div></div>`).join('')}</div>${remGood.length > 8 ? `<p class="small muted">and ${remGood.length - 8} more</p>` : ''}` : ''}
     ${bad.length ? `<details><summary>Show the ones not recognized</summary><p class="small" style="white-space:pre-line">${esc(bad.slice(0, 100).join('\n\n'))}</p></details>` : ''}
     ${remGood.length ? `<div class="acts"><button class="btn main" data-act="remgo">Import ${remGood.length}</button></div>` : ''}` : '<p class="muted">Paste your reminders first.</p>';
 }

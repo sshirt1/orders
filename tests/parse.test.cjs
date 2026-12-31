@@ -11,5 +11,7 @@ const page = P.read('Track package\nTracking code SPXCHI111111111111\nDelivery b
 assert.deepEqual([page.carrier, page.track_date, page.track_deadline, page.last_event], ['SpeedX', '2027-01-08', true, 'Departed sort facility']);
 const rem = P.readReminders('Walmart\n#2000111-12345678\n10/7/26\n$53.04 ($40 gift card and $13.04)\nbeans, wipes\nDue: Oct 10, 2026 at 8:00 PM\nDone: Yes\n=====\nCall the dentist');
 assert.deepEqual([rem.good[0].payments.map(p => p.amount), rem.good[0].packages[0].received_at, rem.bad.length], [[40, 13.04], '2026-10-10', 1]);
+const old = P.readReminders('Shop One\nOrder: 219111\\\\nDec. 1\\\\\\, 2014\\\\n\\\\nReceived one case. \\\\nCharged for 5.\nTags:\nDue: Dec 24, 2014 at 5:00 PM\nDone: Yes\n=====\nShop Two\nOrder:\\\\n007001111155-9000011\\\\nDec. 7\\\\\\, 2014\nTags:\nDue:\nDone: Yes\n=====\nShop Three\nHeadphones\\\\nOrder ID: 162911111184\\\\nNov. 22\\\\\\, 2014\nDue:\nDone: Yes\n=====\nAmazon - socks\nDue:\nDone: Yes');
+assert.deepEqual(old.good.map(o => [o.store, o.order_number, o.purchase_date, o.items, o.packages[0].received_at === null]), [['Shop One', '219111', '2014-12-01', 'Received one case.\nCharged for 5.', false], ['Shop Two', '007001111155-9000011', '2014-12-07', '', false], ['Shop Three', '162911111184', '2014-11-22', 'Headphones', false], ['Amazon', null, null, 'socks', false]]);
 assert(!/Oak|60601|555/.test(P.scrub('12 Oak Street\nChicago, IL 60601\n(312) 555-0100')));
 console.log('All reader checks passed');

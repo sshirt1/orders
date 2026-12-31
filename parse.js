@@ -251,25 +251,39 @@
     const rest = l.replace(/\$[\d,.]+/g, '');
     return { total, payments: /gift|\bgc\b|cash|paypal|wallet|balance|credit|card|visa/i.test(rest) ? [{ method: how(rest), amount: total }] : [] };
   }
+  // Older reminders carry leftover escape marks: "219111\\nDec. 1\\\, 2014" means a new line and a comma
+  const unescapeOld = t => t.replace(/\\+n/g, '\n').replace(/\\+/g, '');
+  const NUM = '#?\\s*([A-Z0-9][A-Z0-9-]{3,}[A-Z0-9])';
+  const LABEL = '(?:order|confirmation|transaction|invoice|reference|ref)\\s*(?:number|num|no\\.?|id|#)?';
   function reminder(raw) {
-    let L = linesOf(clean(raw)); if (!L.length) return null;
+    let L = linesOf(unescapeOld(clean(raw))); if (!L.length) return null;
     const meta = {}; L = L.filter(l => { const m = l.match(/^(Due|Done|Completed|Tags):\s*(.*)$/i); if (!m) return true; meta[m[1].toLowerCase()] = m[2]; return false; });
     if (meta.tags) L.push(...meta.tags.split(/[\n, ]+/).filter(x => /\d{5,}/.test(x)).map(x => '#' + x.replace(/^#/, '')));
     const r = base('', null, null), rest = [];
-    for (const l of L) {
-      const n = l.match(/^(?:order\s*)?#\s*([A-Z0-9][A-Z0-9-]{4,})$/i) || l.match(/^(\d{3}-\d{7}-\d{7}|\d{7}-\d{7,9}|\d{9,})$/);
-      if (n && /\d/.test(n[1])) { if (!r.order_number) r.order_number = n[1]; continue; }
-      if (/^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(l) && !r.purchase_date) { r.purchase_date = readDate(l); continue; }
-      if (/^\$/.test(l) && r.total == null) { const p = readPaid(l); r.total = p.total; r.payments = p.payments; continue; }
-      if (!r.store) { r.store = (STORES.find(([s]) => s.toLowerCase() === l.toLowerCase()) || [l])[0]; continue; }
+    const number = l => { const m = l.match(new RegExp('^' + LABEL + '\\s*[:#-]*\\s*' + NUM + '$', 'i')) || l.match(new RegExp('^#\\s*([A-Z0-9][A-Z0-9-]{4,})$', 'i')) || l.match(/^(\d{3}-\d{7}-\d{7}|\d{7}-\d{7,9}|\d{9,}(?:-\d+)*)$/); return m && /\d{3}/.test(m[1]) ? m[1] : null; };
+    for (let i = 0; i < L.length; i++) {
+      const l = L[i];
+      if (!r.store) {
+        const known = STORES.find(([s]) => new RegExp('^' + s + '(?:\\.com)?(?:$|\\s*[-:\u2013\u2014(])', 'i').test(l));
+        r.store = known ? known[0] : l;
+        const more = known && l.replace(new RegExp('^' + known[0] + '(?:\\.com)?\\s*[-:\u2013\u2014]?\\s*', 'i'), '').replace(/^\((.*)\)$/, '$1').trim(); if (more) rest.push(more);
+        continue;
+      }
+      if (new RegExp('^' + LABEL + '\\s*:?\\s*#?$', 'i').test(l) && L[i + 1] && /^#?[A-Z0-9-]*\d{3}[A-Z0-9-]*$/i.test(L[i + 1]) && !r.order_number) { r.order_number = L[++i].replace(/^#/, ''); continue; }
+      const n = number(l); if (n) { if (!r.order_number) { r.order_number = n; continue; } if (n === r.order_number) continue; }
+      const dm = l.replace(/^(?:ordered|purchased|bought|order date|purchase date|date)\s*(?:on)?\s*:?\s*/i, '');
+      if (!r.purchase_date && (/^\d{1,2}\/\d{1,2}\/\d{2,4}\.?$/.test(dm) || new RegExp('^(?:[a-z]{3,9},?\\s+)?' + MON + '\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?,?\\s+\\d{4}\\.?$', 'i').test(dm))) { const d = readDate(dm); if (d) { r.purchase_date = d; continue; } }
+      if (r.total == null && /^(?:(?:order |grand )?total|paid|amount|cost|price)?\s*:?\s*\$\s*\d/i.test(l)) { const p = readPaid(l); r.total = p.total; r.payments = p.payments; continue; }
       rest.push(l);
     }
-    if (!r.store || (r.total == null && !r.order_number)) return null;
+    const fromList = 'done' in meta || 'due' in meta;
+    if (!r.store || (r.total == null && !r.order_number && !fromList)) return null;
+    if (r.total == null && !r.order_number) r.todo.push('check');
     const tr = findTracking(rest.join('\n'))[0];
     r.items = rest.join('\n'); r.title = short([rest.join(' ')]) || r.store + ' order';
     const due = meta.due ? readDate(meta.due, r.purchase_date) : null, done = /^(yes|true|1)/i.test(meta.done || meta.completed || '');
     r.packages = [pack(Object.assign({ est_from: due, est_to: due, received_at: done ? due || r.purchase_date || today() : null }, tr || {}))];
-    if (r.purchase_date && r.total != null) { const s = r.payments.reduce((a, p) => a + cents(p.amount), 0); if (r.payments.length && s !== cents(r.total)) r.todo.push('payment'); }
+    if (r.total != null && r.payments.length && r.payments.reduce((a, p) => a + cents(p.amount), 0) !== cents(r.total)) r.todo.push('payment');
     return r;
   }
   function readReminders(raw) {
