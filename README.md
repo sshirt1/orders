@@ -1,6 +1,6 @@
 # Orders
 
-A private list of our online orders and when they arrive. Hosted on GitHub Pages, data saved in Supabase behind a login.
+A private list of our online orders and when they arrive. Lives at https://orders.jamesgames.online (GitHub Pages; the address is in `CNAME`), data saved in Supabase behind a login.
 
 - `parse.js` reads order emails, tracking pages and Reminders exports. New stores are added here.
 - `app.js`, `index.html`, `style.css` are the site.
