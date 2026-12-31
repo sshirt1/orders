@@ -1,0 +1,317 @@
+// Reads order emails, tracking pages, tracking numbers and Reminders entries.
+// No page or database code in here, so it can be tested on its own and reused by the email inbox later.
+(function (root) {
+  'use strict';
+  const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  const MON = '(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*';
+  const pad = n => String(n).padStart(2, '0');
+  const iso = (y, m, d) => { const t = new Date(Date.UTC(y, m - 1, d)); return t.getUTCMonth() === m - 1 && t.getUTCDate() === d ? `${y}-${pad(m)}-${pad(d)}` : null; };
+  const toUTC = s => Date.parse(s + 'T00:00:00Z');
+  const addDays = (s, n) => new Date(toUTC(s) + n * 864e5).toISOString().slice(0, 10);
+  const daysBetween = (a, b) => Math.round((toUTC(b) - toUTC(a)) / 864e5);
+  const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+  const money = s => { const m = String(s).replace(/,/g, '').match(/(-)?\s*\$\s*(-)?(\d+(?:\.\d{1,2})?)/); return m ? (m[1] || m[2] ? -1 : 1) * Number(m[3]) : null; };
+  const cents = n => Math.round(Number(n || 0) * 100);
+
+  function clean(t) {
+    return String(t || '').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').replace(/[\u00a0\u2007\u202f]/g, ' ').replace(/\r\n?/g, '\n');
+  }
+  const linesOf = t => t.split('\n').map(x => x.trim()).filter(Boolean);
+
+  // One date out of a piece of text. ref = the day the text was written, used when the year or month is missing.
+  function readDate(s, ref) {
+    ref = ref || today();
+    let m;
+    if ((m = s.match(/\b(\d{4})-(\d{2})-(\d{2})\b/))) return iso(+m[1], +m[2], +m[3]);
+    if ((m = s.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4}|\d{2})\b/))) return iso(+m[3] < 100 ? 2000 + +m[3] : +m[3], +m[1], +m[2]);
+    if ((m = s.match(new RegExp('\\b(' + MON + ')\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,?\\s+(\\d{4})\\b)?', 'i')))) {
+      const mo = MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()) + 1, d = +m[2];
+      if (m[3]) return iso(+m[3], mo, d);
+      const y = +ref.slice(0, 4), c = [y - 1, y, y + 1].map(v => iso(v, mo, d)).filter(Boolean);
+      return c.sort((a, b) => Math.abs(daysBetween(ref, a)) - Math.abs(daysBetween(ref, b)))[0] || null;
+    }
+    if (/\btoday\b/i.test(s)) return ref;
+    if (/\btomorrow\b/i.test(s)) return addDays(ref, 1);
+    if ((m = s.match(/\b(sun|mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?)(?:day)?\b/i))) {
+      const want = DAYS.indexOf(m[1].slice(0, 3).toLowerCase()), have = new Date(toUTC(ref)).getUTCDay();
+      return addDays(ref, (want - have + 7) % 7 || 7);
+    }
+    return null;
+  }
+  function readRange(s, ref) {
+    const m = s.match(new RegExp('(' + MON + '\\.?\\s+\\d{1,2})\\s*[-\u2013\u2014]\\s*(' + MON + '\\.?\\s+)?(\\d{1,2})\\b', 'i'));
+    if (m) { const a = readDate(m[1], ref), b = readDate((m[2] || m[1].replace(/\d+$/, '')) + ' ' + m[3], ref); return [a, b]; }
+    const d = readDate(s, ref); return [d, d];
+  }
+
+  // When the email was sent: works for iPhone replies ("On ... wrote:") and Gmail, Yahoo and Outlook forwards.
+  function sentOn(t) {
+    const m = t.match(/^\s*On\s+(.{6,60}?)\b.{0,80}wrote:/im) && t.match(/^\s*On\s+(.{6,140}?)wrote:/im) || t.match(/^\s*\*?(?:Date|Sent):\*?\s*(.+)$/im);
+    return m ? readDate(m[1]) : null;
+  }
+  function senderOf(t) {
+    const m = t.match(/^\s*On\s.+?<([^>\s]+@[^>\s]+)>\s*wrote:/im) || t.match(/^\s*\*?From:\*?.*?<?([\w.+-]+@[\w.-]+)>?/im);
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  /* ---------- tracking numbers ---------- */
+  const TRACK = [
+    ['SpeedX', /\bSPX[A-Z]{2,5}\d{9,16}\b/],
+    ['UPS', /\b1Z[0-9A-Z]{16}\b/],
+    ['Amazon', /\bTB[ACM]\d{12}\b/],
+    ['USPS', /\b9[1-5]\d{18,20}\b/],
+    ['USPS', /\b[A-Z]{2}\d{9}US\b/]
+  ];
+  function findTracking(t) {
+    const joined = t.replace(/\b(9[1-5]\d{2}(?: \d{4}){4}(?: \d{2,4})?)\b/g, x => x.replace(/ /g, '')).replace(/\b1Z(?: ?[0-9A-Z]{2,4}){4,8}\b/g, x => x.replace(/ /g, ''));
+    const out = [];
+    for (const [carrier, re] of TRACK) for (const m of joined.matchAll(new RegExp(re.source, 'g'))) if (!out.some(o => o.tracking === m[0])) out.push({ carrier, tracking: m[0] });
+    if (/fed\s?ex/i.test(joined)) for (const m of joined.matchAll(/\b(\d{12}|\d{15}|\d{20})\b/g)) if (!out.some(o => o.tracking === m[0])) out.push({ carrier: 'FedEx', tracking: m[0] });
+    return out;
+  }
+  function carrierOf(num) {
+    const s = String(num || '').replace(/\s/g, '').toUpperCase();
+    for (const [c, re] of TRACK) if (new RegExp('^(?:' + re.source.replace(/\\b/g, '') + ')$').test(s)) return c;
+    return /^(\d{12}|\d{15})$/.test(s) ? 'FedEx' : null;
+  }
+  const trackLink = (carrier, n) => {
+    const q = encodeURIComponent(n);
+    return { USPS: 'https://tools.usps.com/go/TrackConfirmAction?tLabels=' + q, UPS: 'https://www.ups.com/track?tracknum=' + q, FedEx: 'https://www.fedex.com/fedextrack/?trknbr=' + q, Amazon: 'https://www.amazon.com/gp/css/order-history' }[carrier] || 'https://t.17track.net/en#nums=' + q;
+  };
+
+  /* ---------- stores ---------- */
+  function amazon(t, ref) {
+    const L = linesOf(t), orders = new Map();
+    let when = null, what = [];
+    for (let i = 0; i < L.length; i++) {
+      const l = L[i];
+      if (/^(now )?(arriving|expected|delivery)\b/i.test(l)) { when = readRange(l, ref); continue; }
+      if (/^\d+ items?\b/i.test(l)) { what.push(l.replace(/^\d+ items?:?\s*/i, m => m.replace(/:?\s*$/, ': ')).replace(/: $/, '')); continue; }
+      const m = l.match(/\b(\d{3}-\d{7}-\d{7})\b/) || (/order\s*#\s*$/i.test(l) && L[i + 1] || '').match(/^(\d{3}-\d{7}-\d{7})/);
+      if (m) {
+        const o = orders.get(m[1]) || { number: m[1], packages: [] };
+        if (when || what.length) o.packages.push({ label: what.join('; '), est_from: when && when[0], est_to: when && when[1] });
+        orders.set(m[1], o); when = null; what = [];
+      }
+    }
+    if (!orders.size) return null;
+    const tm = t.match(/(?:Grand|Order)\s+Total:?\s*(\$[\d,.]+)/i), total = tm ? money(tm[1]) : null;
+    const many = orders.size > 1;
+    return [...orders.values()].map(o => {
+      const labels = o.packages.map(p => p.label).filter(Boolean);
+      const r = base('Amazon', o.number, ref);
+      r.title = labels.map(x => x.replace(/^\d+ items?:\s*/i, '')).join(', ') || 'Amazon order';
+      r.items = labels.join('\n');
+      r.todo = ['items', 'payment'];
+      if (total && !many) { r.total = total; r.payments = [{ method: 'Card', amount: total }]; }
+      if (many) r.notes = 'This email covered ' + orders.size + ' orders' + (total != null ? ' with a combined total of $' + total.toFixed(2) : '') + '.';
+      else if (total === 0) r.notes = 'Email total was $0.00, so this was probably paid by gift card.';
+      r.packages = o.packages.length ? o.packages.map(p => pack(p)) : [pack({})];
+      return r;
+    });
+  }
+
+  function walmart(t, ref) {
+    const num = t.match(/Order\s*(?:number|#)?:?\s*#?\s*(\d{7}-\d{7,9})\b/i) || t.match(/#\s*(\d{7}-\d{7,9})\b/);
+    if (!num) return null;
+    const od = t.match(/Order date:\s*(.+)/i), r = base('Walmart', num[1], od ? readDate(od[1], ref) : ref);
+    const L = linesOf(t), end = L.findIndex(l => /^(recently viewed|explore more|shop anywhere|questions\?)/i.test(l)), B = end > 0 ? L.slice(0, end) : L;
+    const totalAt = B.findIndex(l => /^order total/i.test(l)), payAt = B.findIndex(l => /^payment method/i.test(l));
+    const names = [], packs = []; let cur = null;
+    B.slice(0, totalAt > 0 ? totalAt : B.length).forEach(l => {
+      if (/^(arrives|arriving|delivery by|get it by)\b/i.test(l)) { const [a, b] = readRange(l, r.purchase_date); cur = { est_from: a, est_to: b, names: [] }; packs.push(cur); return; }
+      const m = l.match(/^quantity\s+(\d+)\s+items?\s+(.+)$/i) || l.match(/^(\d+)\s*x\s+(.+)$/i);
+      if (m) { const n = (+m[1] > 1 ? m[1] + 'x ' : '') + m[2]; names.push(n); if (cur) cur.names.push(n); }
+    });
+    r.items = names.join('\n'); r.title = short(names);
+    if (!names.length) { r.title = 'Walmart order'; r.todo.push('items'); }
+    const tm = t.match(/Includes all fees[^\n$]*(\$[\d,.]+)/i) || t.match(/Order total[^$]{0,120}(\$[\d,.]+)/i);
+    if (tm) r.total = money(tm[1]);
+    if (payAt >= 0) {
+      let label = '', last4 = null;
+      for (const l of B.slice(payAt + 1)) {
+        const e = l.match(/ending in\s*(\d{4})/i), $ = money(l), words = l.replace(/ending in\s*\d{4}/i, '').replace(/-?\$[\d,.]+/, '').replace(/\bcard image\b|\bimage\b/ig, '').trim();
+        if (e) last4 = e[1];
+        if (words) label = /gift/i.test(words) ? 'Gift card' : words;
+        if ($ != null) { const p = { method: label || 'Card', amount: Math.abs($) }; if (last4) p.last4 = last4; r.payments.push(p); label = ''; last4 = null; }
+      }
+    }
+    if (!r.payments.length) r.todo.push('payment');
+    const sv = t.match(/saved a total of\s*(\$[\d,.]+)/i); if (sv) r.notes = 'Saved ' + sv[1] + ' on this order.';
+    r.packages = packs.length ? packs.map((p, i) => pack({ est_from: p.est_from, est_to: p.est_to, label: packs.length > 1 ? short(p.names) || 'Package ' + (i + 1) : '' })) : [pack({})];
+    return [r];
+  }
+
+  function vinted(t, ref) {
+    const id = t.match(/Transaction ID\s*:?\s*(\d{6,})/i);
+    if (!id) return null;
+    const pd = t.match(/Payment date\s*:?\s*(.+)/i), r = base('Vinted', id[1], pd ? readDate(pd[1], ref) : ref);
+    const sel = t.match(/^\s*Seller\s*:?\s+(\S+)/im); if (sel) r.seller = sel[1];
+    const block = t.match(/^\s*Order\b[ \t]*:?[ \t]*([\s\S]*?)^\s*Paid\b/im), names = block ? linesOf(block[1]) : [];
+    const bundle = t.match(/"(Bundle \d+ items?)"/i);
+    r.items = names.join('\n'); r.title = bundle ? bundle[1] + (names[0] ? ' (' + names[0] + ', …)' : '') : short(names) || 'Vinted order';
+    const get = k => { const m = t.match(new RegExp('^\\s*' + k + '\\s*:?\\s*(-?\\s*\\$\\s*-?[\\d,.]+)', 'im')); return m ? money(m[1]) : null; };
+    r.total = get('Paid');
+    for (const [k, n] of [['Item', 'Items'], ['Items', 'Items'], ['Shipping', 'Shipping'], ['Vinted fee', 'Vinted fee'], ['Buyer Protection(?: fee)?', 'Buyer protection'], ['Sales tax', 'Sales tax'], ['Discount', 'Discount']]) {
+      const v = get(k); if (v != null) r.charges.push({ label: n, amount: v });
+    }
+    const pm = t.match(/Payment method\s*:?\s*(.+)/i);
+    if (pm) {
+      const parts = [...pm[1].matchAll(/([^,(]+?)\s*\((\$[\d,.]+)\)/g)].map(m => ({ method: m[1].trim(), amount: money(m[2]) }));
+      r.payments = parts.length ? parts : [{ method: pm[1].trim(), amount: r.total }];
+    } else r.todo.push('payment');
+    const days = t.match(/up to (\d+) days/i); if (r.purchase_date) r.ship_by = addDays(r.purchase_date, days ? +days[1] : 7);
+    r.packages = [pack({})];
+    return [r];
+  }
+
+  const base = (store, number, date) => ({ store, order_number: number || null, purchase_date: date || null, total: null, payments: [], charges: [], title: '', items: '', seller: null, ship_by: null, notes: '', todo: [], packages: [] });
+  const pack = p => Object.assign({ label: '', carrier: null, tracking: null, est_from: null, est_to: null, track_date: null, track_deadline: false, status: 'ordered', last_event: null, last_event_at: null }, p);
+  const short = names => { const s = (names || []).slice(0, 2).map(n => n.length > 60 ? n.slice(0, 58).replace(/\s+\S*$/, '') + '…' : n).join(', '); return s + (names && names.length > 2 ? ' +' + (names.length - 2) + ' more' : ''); };
+
+  // Vinted's "Track package" page, pasted or read from a screenshot
+  function trackPage(t) {
+    if (!/tracking (code|number|details)/i.test(t)) return null;
+    const f = findTracking(t)[0]; if (!f) return null;
+    const L = linesOf(t), at = L.findIndex(l => /tracking details/i.test(l)), ev = [];
+    for (let i = Math.max(at, 0); i < L.length; i++) {
+      const m = L[i].match(/^(\d{1,2}\/\d{1,2}\/\d{2,4}),?\s+(\d{1,2}:\d{2}\s*[AP]M)/i);
+      if (m && i) { let k = i - 1, txt = L[k]; if (/^(postal service|SPX|\d{8,})/i.test(txt) && k) txt = L[--k] + ' ' + txt; ev.push({ text: tidyEvent(txt), at: m[1] + ' ' + m[2].toUpperCase(), day: readDate(m[1]) }); }
+    }
+    const by = t.match(/(Deliver(?:y|ed)|Arriv(?:es|ing|al))\s+(by|on)?\s*([^\n]+)/i), d = by && readDate(by[3], ev[0] && ev[0].day);
+    const last = ev[0];
+    return pack({ carrier: f.carrier, tracking: f.tracking, track_date: d, track_deadline: !!(by && /by/i.test(by[2] || '')), status: statusFrom(last ? last.text : 'in transit'), last_event: last && last.text, last_event_at: last && last.at, created_on: ev.length ? ev[ev.length - 1].day : null });
+  }
+  // Screenshots can leave stray marks where the checkmarks were
+  function tidyEvent(s) {
+    const m = s.match(/\b(arriv|depart|in transit|shipped|out for|deliver|tracking code|label|available|accepted|picked up|held|return|attempt|processed)/i);
+    return (m && m.index < 8 ? s.slice(m.index) : s).replace(/[^\w)]+$/, '').trim();
+  }
+  function statusFrom(s) {
+    if (/out for delivery/i.test(s)) return 'out';
+    if (/\bdelivered\b/i.test(s) && !/not delivered|will be delivered|to be delivered/i.test(s)) return 'delivered';
+    if (/(tracking code|label) created/i.test(s)) return 'ordered';
+    return 'shipped';
+  }
+
+  // Shipping emails: matched by order number or tracking number.
+  function shipping(t, ref, store) {
+    const head = linesOf(t).slice(0, 40).join('\n');
+    if (!/(has|have|was|is) (been )?(shipped|delivered)|on (its|the) way|out for delivery|package (was |has been )?(delivered|shipped)|\bshipped!|\bdelivered!/i.test(head)) return null;
+    const num = t.match(/\b(\d{3}-\d{7}-\d{7})\b/) || t.match(/#\s*(\d{7}-\d{7,9})\b/), tr = findTracking(t)[0];
+    if (!num && !tr) return null;
+    const arr = t.match(/(?:arriv(?:es|ing)|expected|estimated|deliver(?:y|s) by|by)\b[^\n]*/i), [a, b] = arr ? readRange(arr[0], ref) : [null, null];
+    const st = /out for delivery/i.test(head) ? 'out' : /(was|has been|is|package) delivered|\bdelivered!/i.test(head) && !/will be delivered/i.test(head) ? 'delivered' : 'shipped';
+    return { type: 'package', store, order_number: num ? num[1] : null, pkg: pack({ carrier: tr && tr.carrier, tracking: tr && tr.tracking, est_from: a, est_to: b, status: st }) };
+  }
+
+  const STORES = [['Amazon', /amazon\.com/i], ['Walmart', /walmart/i], ['Vinted', /vinted/i], ['Target', /target\.com/i], ['eBay', /ebay\.com/i], ['Etsy', /etsy\.com/i], ['Best Buy', /bestbuy/i], ['Costco', /costco/i], ['Temu', /temu/i], ['Poshmark', /poshmark/i], ['Mercari', /mercari/i]];
+
+  // Main door: returns {type:'orders'|'package'|'unknown', ...}
+  function read(raw) {
+    const t = clean(raw).trim();
+    if (!t) return { type: 'unknown', reason: 'Nothing was pasted.' };
+    const solo = t.replace(/\s/g, '').toUpperCase(), sc = t.length < 60 && carrierOf(solo);
+    if (sc) return { type: 'package', pkg: pack({ carrier: sc, tracking: solo, status: 'shipped' }) };
+    const page = trackPage(t); if (page) return { type: 'package', pkg: page };
+    const ref = sentOn(t), from = senderOf(t), hit = STORES.find(([, re]) => re.test(from)) || STORES.find(([, re]) => re.test(t)), store = hit ? hit[0] : null;
+    const day = ref || today();
+    const confirms = /thank(?:s| you) for your order|payment has been received|purchase receipt|grand total|order total/i.test(t);
+    const ship = !confirms && shipping(t, day, store); if (ship) return ship;
+    const fn = { Amazon: amazon, Walmart: walmart, Vinted: vinted }[store], got = fn && fn(t, day);
+    if (got && !ref && store === 'Amazon') got.forEach(o => { o.purchase_date = null; o.todo.push('date'); });
+    if (got) return { type: 'orders', orders: got, dated: !!ref || store !== 'Amazon' };
+    const rem = reminder(t); if (rem && rem.order_number && rem.total != null) return { type: 'orders', orders: [rem], dated: true };
+    const g = base(store || '', null, ref);
+    const n = t.match(/(?:order|transaction|confirmation)\s*(?:number|no\.?|id|#)?\s*[:#]\s*#?\s*([A-Z0-9][A-Z0-9-]{4,})/i); if (n && /\d/.test(n[1])) g.order_number = n[1];
+    const tot = t.match(/(?:grand|order)?\s*total(?: paid)?\s*:?\s*(\$[\d,.]+)/i); if (tot) g.total = money(tot[1]);
+    g.packages = [pack(findTracking(t)[0] || {})]; g.todo = ['items', 'payment'];
+    return { type: 'unknown', reason: store ? `This doesn't look like the ${store} emails I know how to read.` : "I don't know this store's emails yet.", guess: g };
+  }
+
+  // Several emails pasted at once
+  function readMany(raw) {
+    const t = clean(raw), at = [...t.matchAll(/^\s*(?:On .{10,160}wrote:|-{3,}\s*Forwarded message\s*-{3,}|Begin forwarded message:)\s*$/gim)].map(m => m.index);
+    if (at.length < 2) return [Object.assign(read(t), { raw: t })];
+    return at.map((a, i) => t.slice(a, at[i + 1])).map(x => Object.assign(read(x), { raw: x }));
+  }
+
+  /* ---------- Reminders ---------- */
+  // "$53.04 ($40 gift card and $13.04)" -> total + how it was paid
+  function readPaid(l) {
+    const total = money(l); if (total == null) return null;
+    const how = s => /gift|\bgc\b/i.test(s) ? 'Gift card' : /cash/i.test(s) ? 'Cash' : /paypal/i.test(s) ? 'PayPal' : /wallet|balance/i.test(s) ? 'Wallet' : /credit/i.test(s) && !/card/i.test(s) ? 'Store credit' : 'Card';
+    const inside = l.match(/\(([^)]*\$[^)]*)\)/);
+    if (inside) {
+      const p = [...inside[1].matchAll(/\$[\d,.]*\d[^$]*/g)].map(m => ({ method: how(m[0]), amount: money(m[0]) }));
+      if (p.length === 1 && cents(p[0].amount) < cents(total)) p.push({ method: p[0].method === 'Card' ? 'Gift card' : 'Card', amount: (cents(total) - cents(p[0].amount)) / 100 });
+      return { total, payments: p };
+    }
+    const rest = l.replace(/\$[\d,.]+/g, '');
+    return { total, payments: /gift|\bgc\b|cash|paypal|wallet|balance|credit|card|visa/i.test(rest) ? [{ method: how(rest), amount: total }] : [] };
+  }
+  function reminder(raw) {
+    let L = linesOf(clean(raw)); if (!L.length) return null;
+    const meta = {}; L = L.filter(l => { const m = l.match(/^(Due|Done|Completed|Tags):\s*(.*)$/i); if (!m) return true; meta[m[1].toLowerCase()] = m[2]; return false; });
+    if (meta.tags) L.push(...meta.tags.split(/[\n, ]+/).filter(x => /\d{5,}/.test(x)).map(x => '#' + x.replace(/^#/, '')));
+    const r = base('', null, null), rest = [];
+    for (const l of L) {
+      const n = l.match(/^(?:order\s*)?#\s*([A-Z0-9][A-Z0-9-]{4,})$/i) || l.match(/^(\d{3}-\d{7}-\d{7}|\d{7}-\d{7,9}|\d{9,})$/);
+      if (n && /\d/.test(n[1])) { if (!r.order_number) r.order_number = n[1]; continue; }
+      if (/^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(l) && !r.purchase_date) { r.purchase_date = readDate(l); continue; }
+      if (/^\$/.test(l) && r.total == null) { const p = readPaid(l); r.total = p.total; r.payments = p.payments; continue; }
+      if (!r.store) { r.store = (STORES.find(([s]) => s.toLowerCase() === l.toLowerCase()) || [l])[0]; continue; }
+      rest.push(l);
+    }
+    if (!r.store || (r.total == null && !r.order_number)) return null;
+    const tr = findTracking(rest.join('\n'))[0];
+    r.items = rest.join('\n'); r.title = short([rest.join(' ')]) || r.store + ' order';
+    const due = meta.due ? readDate(meta.due, r.purchase_date) : null, done = /^(yes|true|1)/i.test(meta.done || meta.completed || '');
+    r.packages = [pack(Object.assign({ est_from: due, est_to: due, received_at: done ? due || r.purchase_date || today() : null }, tr || {}))];
+    if (r.purchase_date && r.total != null) { const s = r.payments.reduce((a, p) => a + cents(p.amount), 0); if (r.payments.length && s !== cents(r.total)) r.todo.push('payment'); }
+    return r;
+  }
+  function readReminders(raw) {
+    const blocks = clean(raw).split(/^\s*={3,}\s*$/m).map(b => b.trim()).filter(Boolean), good = [], bad = [];
+    for (const b of blocks) { const r = reminder(b); r ? good.push(r) : bad.push(b); }
+    return { good, bad };
+  }
+
+  // Difference between what was paid and what the lines or payments add up to
+  function mismatch(o) {
+    if (o.total == null) return null;
+    const sum = a => (a || []).reduce((x, y) => x + cents(y.amount), 0), T = cents(o.total);
+    if ((o.payments || []).length && sum(o.payments) !== T) return { kind: 'payments', off: (sum(o.payments) - T) / 100 };
+    if ((o.charges || []).length && sum(o.charges) !== T) return { kind: 'charges', off: (sum(o.charges) - T) / 100 };
+    return null;
+  }
+
+  // Add new details to an order already saved. Never overwrites something that is already filled in.
+  function merge(old, add) {
+    const out = {}, todo = new Set(old.todo || []);
+    for (const k of ['purchase_date', 'seller', 'ship_by', 'buyer']) if (!old[k] && add[k]) out[k] = add[k];
+    const addPay = (add.payments || []).length && !(add.todo || []).includes('payment');
+    if (add.total != null && (old.total == null || (todo.has('payment') && addPay))) out.total = add.total;
+    if (addPay && (!(old.payments || []).length || todo.has('payment'))) { out.payments = add.payments; todo.delete('payment'); }
+    if (!(old.charges || []).length && (add.charges || []).length) out.charges = add.charges;
+    if (add.purchase_date && todo.has('date')) { out.purchase_date = add.purchase_date; todo.delete('date'); }
+    if (add.items && !(add.todo || []).includes('items') && (!old.items || todo.has('items'))) { out.items = add.items; out.title = add.title; todo.delete('items'); }
+    if (add.notes && !(old.notes || '').includes(add.notes)) out.notes = [old.notes, add.notes].filter(Boolean).join('\n');
+    if (todo.size !== (old.todo || []).length) out.todo = [...todo];
+    return out;
+  }
+
+  // Take out street addresses, phone numbers and personal email addresses before anything is saved or copied
+  function scrub(raw) {
+    const street = '(?:st|street|ave|avenue|rd|road|dr|drive|ln|lane|ct|court|blvd|boulevard|way|pl|place|ter|terrace|cir|circle|pkwy|parkway|hwy)';
+    return clean(raw)
+      .replace(/^.*\b[A-Z]{2},?\s+\d{5}(?:-\d{4})?\b.*$/gm, '[address removed]')
+      .replace(new RegExp('^\\s*\\d{1,6}\\s+[^\\n$]{2,50}\\b' + street + '\\b\\.?[^\\n$]{0,30}$', 'gim'), '[address removed]')
+      .replace(/^.{1,40}\s-\s[A-Za-z .]+,\s*[A-Z]{2}\s*$/gm, '[name and city removed]')
+      .replace(/[\w.+-]+@([\w-]+\.)+[a-z]{2,}/gi, m => /@.*(amazon|walmart|vinted|target|ebay|etsy|bestbuy|costco|temu|poshmark|mercari|usps|ups|fedex)\./i.test(m) ? m : '[email removed]')
+      .replace(/\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b/g, '[phone removed]');
+  }
+
+  root.OrderParse = { read, readMany, readReminders, reminder, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, pack, base, cents };
+})(typeof globalThis !== 'undefined' ? globalThis : this);

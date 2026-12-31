@@ -1,0 +1,434 @@
+'use strict';
+const P = window.OrderParse, CFG = window.ORD_CONFIG;
+const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const usd = n => n == null || n === '' ? '' : (n < 0 ? '-' : '') + '$' + Math.abs(Number(n)).toFixed(2);
+const day = (s, o) => s ? new Date(s + 'T12:00:00').toLocaleDateString('en-US', o || { weekday: 'short', month: 'short', day: 'numeric' }) : '';
+const full = s => day(s, { month: 'short', day: 'numeric', year: 'numeric' });
+const sb = window.supabase ? window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey) : null;
+const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], tab: 'board', q: '', store: '', status: '', queue: [], more: 60, stale: false };
+let toastT; const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 3200); };
+const friendly = e => !navigator.onLine ? 'You are offline. Try again when you have a connection.' : /duplicate key.*tracking/i.test(e.message) ? 'That tracking number is already saved.' : /duplicate key/i.test(e.message) ? 'That order number is already saved.' : e.message || 'Something went wrong.';
+async function must(q) { const { data, error } = await q; if (error) throw error; return data; }
+
+/* ---------- data ---------- */
+async function pull(table) {
+  const out = [];
+  for (let a = 0; ; a += 1000) { const d = await must(sb.from(table).select('*').order('created_at', { ascending: false }).order('id').range(a, a + 999)); out.push(...d); if (d.length < 1000) return out; }
+}
+const cacheKey = () => 'orders-copy-' + S.user.id;
+async function load() {
+  try {
+    const members = await must(sb.from('ord_members').select('*').order('joined_at'));
+    S.members = members; S.me = members.find(m => m.user_id === S.user.id) || null;
+    if (!S.me) return;
+    [S.orders, S.packages, S.unread] = await Promise.all([pull('ord_orders'), pull('ord_packages'), pull('ord_unread')]);
+    S.stale = false; S.at = Date.now();
+    try { localStorage.setItem(cacheKey(), JSON.stringify({ me: S.me, members, orders: S.orders, packages: S.packages, unread: S.unread })); } catch { }
+  } catch (e) {
+    let c = null; try { c = JSON.parse(localStorage.getItem(cacheKey())); } catch { }
+    if (!c) throw e;
+    Object.assign(S, c, { stale: true });
+  }
+  $('#state').textContent = S.stale ? 'Offline copy' : '';
+}
+async function refresh() { await load(); render(); }
+const orderOf = p => S.orders.find(o => o.id === p.order_id);
+const packsOf = o => S.packages.filter(p => p.order_id === o.id).sort((a, b) => a.created_at < b.created_at ? -1 : 1);
+const names = () => [...new Set([...S.members.map(m => m.name), ...S.orders.map(o => o.buyer)].filter(Boolean))];
+const due = p => p.track_date || p.est_to || p.est_from;
+const gap = o => o && !o.mismatch_note ? P.mismatch(o) : null;
+const NEED = { payment: 'how it was paid', items: 'what you bought', date: 'the purchase date' };
+
+const O_COLS = ['store', 'order_number', 'purchase_date', 'total', 'payments', 'charges', 'mismatch_note', 'title', 'items', 'seller', 'buyer', 'ship_by', 'flag', 'refund_amount', 'return_by', 'notes', 'todo', 'source'];
+const P_COLS = ['order_id', 'label', 'carrier', 'tracking', 'est_from', 'est_to', 'track_date', 'track_deadline', 'status', 'last_event', 'last_event_at', 'received_at'];
+const pick = (o, cols) => Object.fromEntries(cols.filter(k => o[k] !== undefined).map(k => [k, o[k] === '' && k !== 'title' && k !== 'items' && k !== 'notes' && k !== 'label' ? null : o[k]]));
+const findSame = o => o.order_number ? S.orders.find(x => x.order_number === o.order_number && x.store.toLowerCase() === (o.store || '').toLowerCase()) : null;
+// An order this old has almost certainly arrived, so it goes to history instead of the board
+const settle = (o, p) => { const d = p.est_to || p.est_from || o.purchase_date; return !p.received_at && d && P.daysBetween(d, P.today()) > 45 ? { ...p, received_at: d } : p; };
+
+async function saveNew(o, source) {
+  const row = await must(sb.from('ord_orders').insert({ ...pick(o, O_COLS), store: o.store || 'Other', source, household_id: S.me.household_id }).select().single());
+  try { await must(sb.from('ord_packages').insert((o.packages && o.packages.length ? o.packages : [P.pack({})]).map(p => ({ ...pick(settle(o, p), P_COLS), order_id: row.id, household_id: S.me.household_id })))); }
+  catch (e) { await sb.from('ord_orders').delete().eq('id', row.id); throw e; }
+  return row;
+}
+async function saveMerge(old, add) {
+  const ch = P.merge(old, add);
+  if (Object.keys(ch).length) await must(sb.from('ord_orders').update(ch).eq('id', old.id));
+  const mine = packsOf(old), inc = add.packages || [];
+  for (let i = 0; i < inc.length; i++) {
+    const a = inc[i], b = mine[i];
+    if (b) { const u = {}; for (const k of ['label', 'carrier', 'tracking', 'est_from', 'est_to', 'received_at']) if (!b[k] && a[k]) u[k] = a[k]; if (Object.keys(u).length) await must(sb.from('ord_packages').update(u).eq('id', b.id)); }
+    else if (!mine.every(m => m.received_at)) await must(sb.from('ord_packages').insert({ ...pick(a, P_COLS), order_id: old.id, household_id: S.me.household_id }));
+  }
+}
+
+/* ---------- board ---------- */
+function boardGroups() {
+  const T = P.today(), G = new Map(), put = (k, title, sub, p, cls) => { if (!G.has(k)) G.set(k, { k, title, sub, cls, list: [] }); G.get(k).list.push(p); };
+  for (const p of S.packages) {
+    const o = orderOf(p); if (o && o.flag === 'canceled') continue;
+    if (p.received_at) continue;
+    if (!o && !p.label) { put(1, 'Unmatched packages', 'Choose an order, or name it', p); continue; }
+    if (o && o.flag) continue;
+    const d = due(p), n = d ? P.daysBetween(T, d) : null;
+    if (p.status === 'delivered') put(2, 'Delivered', 'Check these off when you have them', p, 'good');
+    else if (n != null && n < 0) put(0, 'Needs attention', '', { ...p, why: `Expected ${day(d)}` }, 'alert');
+    else if (n == null && o && o.ship_by && p.status === 'ordered' && P.daysBetween(T, o.ship_by) < 0) put(0, 'Needs attention', '', { ...p, why: `Should have shipped by ${day(o.ship_by)}` }, 'alert');
+    else if (p.status === 'out' || n === 0) put(10, 'Today', day(T), p);
+    else if (n != null && n <= 7) put(10 + n, n === 1 ? 'Tomorrow' : `In ${n} days`, day(d), p);
+    else if (n != null) put(20, 'Later', 'More than a week away', p);
+    else if (p.status === 'shipped') put(21, 'On the way', 'No date yet', p);
+    else put(22, 'Waiting to ship', o && o.store === 'Vinted' ? 'Add tracking when you get it' : 'No date yet', p);
+  }
+  for (const o of S.orders) if (o.flag === 'issue' || o.flag === 'refund') {
+    const p = packsOf(o)[0] || { id: '', order_id: o.id };
+    put(0, 'Needs attention', '', { ...p, why: o.flag === 'refund' ? 'Awaiting refund' + (o.refund_amount ? ' of ' + usd(o.refund_amount) : '') : 'Problem with this order', noGot: true }, 'alert');
+  }
+  const out = [...G.values()].sort((a, b) => a.k - b.k);
+  out.forEach(g => g.list.sort((a, b) => (due(a) || '9') < (due(b) || '9') ? -1 : 1));
+  return out;
+}
+function packRow(p) {
+  const o = orderOf(p), d = due(p), sib = o ? packsOf(o) : [];
+  const title = (sib.length > 1 && p.label) || (o && o.title) || p.label || p.tracking || 'Package';
+  const tags = [];
+  if (p.why) tags.push(['bad', p.why]);
+  if (p.status === 'out') tags.push(['good', 'Out for delivery']);
+  else if (p.status === 'ordered' && d && !p.why) tags.push(['', 'Not shipped yet']);
+  if (p.track_deadline && p.track_date && !p.why) tags.push(['', 'by ' + day(p.track_date)]);
+  if (o && (o.todo || []).length) tags.push(['warn', 'Needs details']);
+  if (gap(o)) tags.push(['warn', 'Off by ' + usd(Math.abs(gap(o).off))]);
+  const meta = [o ? o.store : p.carrier, o && o.buyer, sib.length > 1 ? `package ${sib.findIndex(x => x.id === p.id) + 1} of ${sib.length}` : '', o && p.carrier].filter(Boolean).join(' · ');
+  const change = p.track_date && p.est_to && p.track_date !== p.est_to ? `Store said ${day(p.est_to)}` : '';
+  return `<div class="row"><button class="open" data-open="${o ? o.id : ''}" data-pack="${p.id}">
+    <div class="t">${esc(title)}</div><div class="m">${esc(meta)}</div>
+    ${p.last_event ? `<div class="m">${esc(p.last_event)}${p.last_event_at ? ', ' + esc(p.last_event_at) : ''}</div>` : ''}${change ? `<div class="m">${esc(change)}</div>` : ''}
+    ${tags.length ? `<div class="tags">${tags.map(t => `<span class="tag ${t[0]}">${esc(t[1])}</span>`).join('')}</div>` : ''}</button>
+    ${p.id && !p.noGot && (o || p.label) ? `<button class="btn got" data-got="${p.id}" aria-label="Mark received: ${esc(title)}">Received</button>` : ''}</div>`;
+}
+function vBoard() {
+  const g = boardGroups();
+  return `${S.unread.length ? `<button class="btn" data-tab="add" style="width:100%;margin-bottom:8px">${S.unread.length} email${S.unread.length > 1 ? 's' : ''} couldn't be read</button>` : ''}
+  ${g.length ? g.map(x => `<h2 class="${x.cls === 'alert' ? 'alert' : ''}">${esc(x.title)} <small>${esc(x.sub)}</small></h2><div class="list">${x.list.map(packRow).join('')}</div>`).join('')
+    : `<div class="empty"><p>Nothing on the way.</p><button class="btn main" data-tab="add">Add an order</button></div>`}`;
+}
+
+/* ---------- all orders ---------- */
+function orderState(o) {
+  const ps = packsOf(o);
+  return o.flag || (ps.length && ps.every(p => p.received_at) ? 'received' : 'open');
+}
+const STATE = { open: ['', 'Open'], received: ['good', 'Received'], issue: ['bad', 'Problem'], refund: ['bad', 'Awaiting refund'], canceled: ['warn', 'Canceled'] };
+function found() {
+  const words = S.q.toLowerCase().split(/\s+/).filter(Boolean);
+  return S.orders.filter(o => {
+    if (S.store && o.store !== S.store) return false;
+    if (S.status === 'details') { if (!(o.todo || []).length && !gap(o)) return false; }
+    else if (S.status && orderState(o) !== S.status) return false;
+    if (!words.length) return true;
+    const hay = [o.store, o.order_number, o.title, o.items, o.seller, o.buyer, o.notes, o.total, full(o.purchase_date), o.purchase_date, ...(o.payments || []).map(p => p.method + ' ' + p.amount + ' ' + (p.last4 || '')), ...packsOf(o).map(p => p.tracking + ' ' + p.label)].join(' ').toLowerCase();
+    return words.every(w => hay.includes(w));
+  }).sort((a, b) => (b.purchase_date || '') < (a.purchase_date || '') ? -1 : 1);
+}
+function results() {
+  const f = found(), sum = f.reduce((a, o) => a + P.cents(o.flag === 'canceled' ? 0 : o.total), 0) / 100;
+  return `<p class="muted small">${f.length} order${f.length === 1 ? '' : 's'} · ${usd(sum)}</p>` + (f.length ? `<div class="list">${f.slice(0, S.more).map(o => {
+    const st = STATE[orderState(o)];
+    return `<div class="row"><button class="open" data-open="${o.id}"><div class="t">${esc(o.title || o.store + ' order')}</div><div class="m">${esc([o.store, full(o.purchase_date), o.buyer].filter(Boolean).join(' · '))}</div>
+      <div class="tags"><span class="tag ${st[0]}">${st[1]}</span>${(o.todo || []).length ? '<span class="tag warn">Needs details</span>' : ''}${gap(o) ? `<span class="tag warn">Off by ${usd(Math.abs(gap(o).off))}</span>` : ''}</div></button><span class="amt">${usd(o.total)}</span></div>`;
+  }).join('')}</div>${f.length > S.more ? '<div class="acts"><button class="btn" data-act="more">Show more</button></div>' : ''}` : '<p class="empty">No orders match.</p>');
+}
+function vAll() {
+  const stores = [...new Set(S.orders.map(o => o.store))].sort();
+  return `<div class="filters"><input type="search" id="q" placeholder="Search items, numbers, notes" aria-label="Search orders" value="${esc(S.q)}">
+    <select id="fs" aria-label="Store"><option value="">All stores</option>${stores.map(s => `<option ${s === S.store ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
+    <select id="ft" aria-label="Status"><option value="">Any status</option>${Object.entries(STATE).map(([k, v]) => `<option value="${k}" ${k === S.status ? 'selected' : ''}>${v[1]}</option>`).join('')}<option value="details" ${S.status === 'details' ? 'selected' : ''}>Needs details</option></select></div><div id="res">${results()}</div>`;
+}
+
+/* ---------- add ---------- */
+function vAdd() {
+  return `<div class="card"><h2>Paste it in</h2><p class="muted small">An order email, a shipping email, a tracking number, or the text of a tracking page. Several emails at once is fine.</p>
+    <label for="paste">Text<textarea class="big" id="paste"></textarea></label>
+    <div class="acts"><button class="btn main" data-act="read">Read it</button><label class="btn" style="margin:0">From a screenshot<input type="file" id="shot" accept="image/*" multiple hidden></label><button class="btn" data-act="blank">Type it in</button></div>
+    <p class="muted small" id="shotmsg">Screenshots are read on this device and never uploaded.</p></div>
+  ${S.unread.length ? `<h2>Couldn't read <small>Copy the report to Claude to get these fixed</small></h2><div class="list">${S.unread.map(u => `<div class="row"><div class="open"><div class="t">${esc(u.reason)}</div><div class="m">${esc(u.body.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 2).join(' ').slice(0, 130))}</div>
+    <div class="acts" style="margin-bottom:0"><button class="btn" data-copy="${u.id}">Copy report</button><button class="btn" data-again="${u.id}">Try again</button><button class="btn bad" data-drop="${u.id}">Remove</button></div></div></div>`).join('')}</div>` : ''}`;
+}
+async function readText(text) {
+  if (!text.trim()) return toast('Paste something first.');
+  S.queue = P.readMany(text); $('#paste') && ($('#paste').value = ''); next();
+}
+async function next() {
+  const r = S.queue.shift(); if (!r) { closeSheet(); return refresh(); }
+  if (r.type === 'orders') {
+    const [o, ...rest] = r.orders; if (rest.length) S.queue.unshift({ ...r, orders: rest });
+    const old = findSame(o); return old ? mergeSheet(old, o) : editSheet(o, null, 'email');
+  }
+  if (r.type === 'package') return packageSheet(r);
+  const body = P.scrub(r.raw || '').slice(0, 30000);
+  try { await must(sb.from('ord_unread').insert({ household_id: S.me.household_id, reason: r.reason, body })); await load(); } catch (e) { toast(friendly(e)); if ($('#paste')) $('#paste').value = r.raw || ''; return; }
+  if (r.guess && (r.guess.order_number || r.guess.total != null)) return editSheet(r.guess, null, 'email', r.reason + ' It is saved under "Couldn\'t read" so it can be fixed. Fill in what you can here.');
+  toast("Couldn't read that one. It's saved below."); S.tab = 'add'; render(); if (S.queue.length) next();
+}
+const loadScript = src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => no(new Error("Couldn't load the screenshot reader.")); document.head.append(s); });
+async function readShots(files) {
+  const msg = $('#shotmsg');
+  try {
+    msg.textContent = 'Reading… the first time takes a little longer.';
+    if (!window.Tesseract) await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
+    const w = await window.Tesseract.createWorker('eng'), got = [];
+    await w.setParameters({ tessedit_pageseg_mode: '6' });
+    for (const f of files) { const { data } = await w.recognize(f); got.push(Object.assign(P.read(data.text), { raw: data.text })); }
+    await w.terminate(); S.queue = got; msg.textContent = 'Screenshots are read on this device and never uploaded.'; next();
+  } catch (e) { msg.textContent = friendly(e); }
+}
+
+/* ---------- sheets ---------- */
+const sheet = $('#sheet');
+function openSheet(title, body, foot) {
+  sheet.innerHTML = `<div class="sh"><h1>${esc(title)}</h1><button class="x" data-act="close" aria-label="Close">×</button></div><div class="sb">${body}</div>${foot ? `<div class="sf">${foot}</div>` : ''}`;
+  if (!sheet.open) sheet.showModal(); sheet.scrollTop = 0;
+}
+function closeSheet() { S.onSave = null; if (sheet.open) sheet.close(); }
+
+const payRow = p => `<div class="pay"><input name="pm" list="methods" placeholder="Card" aria-label="Paid with" value="${esc(p.method)}"><input name="pa" inputmode="decimal" placeholder="0.00" aria-label="Amount" value="${p.amount != null ? Number(p.amount).toFixed(2) : ''}"><input name="p4" inputmode="numeric" maxlength="4" placeholder="last 4" aria-label="Card last 4 digits" value="${esc(p.last4)}"><button type="button" class="x" data-act="delpay" aria-label="Remove payment">×</button></div>`;
+const packBox = (p, i, n) => `<fieldset class="pk" data-id="${p.id || ''}"><legend>Package${n > 1 ? ' ' + (i + 1) : ''}</legend>
+  ${n > 1 || p.label ? `<label>What's in it<input name="label" value="${esc(p.label)}"></label>` : ''}
+  <div class="two"><label>Tracking number<input name="tracking" autocapitalize="characters" autocomplete="off" value="${esc(p.tracking)}"></label><label>Carrier<input name="carrier" list="carriers" value="${esc(p.carrier)}"></label>
+  <label>Store's estimate<input type="date" name="est_to" value="${esc(p.est_to)}"></label><label>Tracking says<input type="date" name="track_date" value="${esc(p.track_date)}"></label>
+  <label>Status<select name="status">${[['ordered', 'Not shipped yet'], ['shipped', 'On the way'], ['out', 'Out for delivery'], ['delivered', 'Delivered']].map(([k, v]) => `<option value="${k}" ${p.status === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label><label>Received on<input type="date" name="received_at" value="${esc(p.received_at)}"></label></div></fieldset>`;
+
+function editSheet(o, id, source, why) {
+  const isNew = !id, packs = (isNew ? (o.packages && o.packages.length ? o.packages : [P.pack({})]) : packsOf(o)), todo = (o.todo || []).map(k => NEED[k]).filter(Boolean), g = gap(o);
+  const buyer = o.buyer || (isNew ? S.me.name : '');
+  openSheet(isNew ? 'Check and save' : 'Edit order', `${why ? `<div class="note info">${esc(why)}</div>` : ''}${todo.length ? `<div class="note">Still needs ${esc(todo.join(' and '))}.</div>` : ''}
+  <form id="of"><div class="two"><label>Store<input name="store" list="stores" required value="${esc(o.store)}"></label><label>Order number<input name="order_number" autocomplete="off" value="${esc(o.order_number)}"></label>
+  <label>Purchase date<input type="date" name="purchase_date" value="${esc(o.purchase_date)}"></label><label>Total<input name="total" inputmode="decimal" placeholder="0.00" value="${o.total != null ? Number(o.total).toFixed(2) : ''}"></label></div>
+  <label>Short description<input name="title" value="${esc(o.title)}"></label><label>Everything in it <span class="hint">one per line</span><textarea name="items">${esc(o.items)}</textarea></label>
+  <fieldset><legend>How it was paid</legend><div id="pays">${((o.payments || []).length ? o.payments : [{}]).map(payRow).join('')}</div><button type="button" class="btn" data-act="addpay" style="margin-bottom:12px">Add another</button></fieldset>
+  ${g || o.mismatch_note ? `<div class="note">${g ? esc(gapText(g)) : 'You explained a difference in the amounts.'}<label>What explains it?<input name="mismatch_note" placeholder="Discount the email left out" value="${esc(o.mismatch_note)}"></label></div>` : ''}
+  <div id="packs">${packs.map((p, i) => packBox(p, i, packs.length)).join('')}</div><button type="button" class="btn" data-act="addpack" style="margin-bottom:14px">Add a package</button>
+  <div class="two"><label>Bought by<input name="buyer" list="buyers" value="${esc(buyer)}"></label><label>Seller<input name="seller" value="${esc(o.seller)}"></label>
+  <label>Status<select name="flag"><option value="">All good</option>${['issue', 'refund', 'canceled'].map(k => `<option value="${k}" ${o.flag === k ? 'selected' : ''}>${STATE[k][1]}</option>`).join('')}</select></label><label>Refund amount<input name="refund_amount" inputmode="decimal" value="${o.refund_amount ?? ''}"></label>
+  <label>Ships by<input type="date" name="ship_by" value="${esc(o.ship_by)}"></label><label>Return by<input type="date" name="return_by" value="${esc(o.return_by)}"></label></div>
+  <label>Notes<textarea name="notes">${esc(o.notes)}</textarea></label></form>
+  <datalist id="stores">${[...new Set(['Amazon', 'Walmart', 'Vinted', 'Target', ...S.orders.map(x => x.store)])].map(s => `<option>${esc(s)}`).join('')}</datalist><datalist id="buyers">${names().map(s => `<option>${esc(s)}`).join('')}</datalist>
+  <datalist id="methods"><option>Card<option>Gift card<option>Apple Pay<option>PayPal<option>Cash<option>Store credit</datalist><datalist id="carriers"><option>USPS<option>UPS<option>FedEx<option>SpeedX<option>Amazon</datalist>`,
+    `<button class="btn" data-act="${isNew ? 'skip' : 'back'}">${isNew ? 'Skip' : 'Cancel'}</button><button class="btn main" data-act="save">Save</button>`);
+  S.onSave = async () => {
+    const f = $('#of'); if (!f.reportValidity()) return;
+    const v = Object.fromEntries(['store', 'order_number', 'purchase_date', 'title', 'items', 'buyer', 'seller', 'flag', 'ship_by', 'return_by', 'notes'].map(k => [k, f.elements[k].value.trim()]));
+    const num = s => { const n = parseFloat(String(s).replace(/[$,]/g, '')); return isFinite(n) ? n : null; };
+    v.total = num(f.elements.total.value); v.refund_amount = num(f.elements.refund_amount.value);
+    v.payments = $$('.pay', f).map(r => ({ method: $('[name=pm]', r).value.trim() || 'Card', amount: num($('[name=pa]', r).value), last4: $('[name=p4]', r).value.trim() || undefined })).filter(x => x.amount != null);
+    v.charges = o.charges || []; v.mismatch_note = f.elements.mismatch_note ? f.elements.mismatch_note.value.trim() : o.mismatch_note || null;
+    v.todo = (o.todo || []).filter(k => k === 'payment' ? !(v.payments.length && v.total != null) : k === 'items' ? v.items === (o.items || '') && v.title === (o.title || '') : k === 'date' ? !v.purchase_date : true);
+    const ps = $$('.pk', f).map((r, i) => {
+      const val = k => { const e = $(`[name=${k}]`, r); return e ? e.value.trim() : undefined; }, was = packs[i] || {};
+      const tr = (val('tracking') || '').replace(/\s/g, '').toUpperCase(), td = val('track_date');
+      const p = { ...pick(was, P_COLS), id: r.dataset.id, label: val('label') ?? was.label ?? '', tracking: tr || null, carrier: val('carrier') || P.carrierOf(tr) || null, est_to: val('est_to') || null, track_date: td || null, status: val('status'), received_at: val('received_at') || null };
+      if (p.est_from && (!p.est_to || p.est_from > p.est_to || p.est_to !== was.est_to)) p.est_from = p.est_to;
+      if ((td || null) !== (was.track_date || null)) p.track_deadline = false;
+      if (tr && !was.tracking && p.status === 'ordered') p.status = 'shipped';
+      return p;
+    });
+    if (isNew) { const same = findSame(v); if (same) { await saveMerge(same, { ...v, packages: ps }); toast('Added to the order you already had'); } else { await saveNew({ ...v, packages: ps }, source || 'manual'); toast('Saved'); } await load(); return next(); }
+    await must(sb.from('ord_orders').update(pick(v, O_COLS)).eq('id', id));
+    for (const p of ps) { const row = { ...pick(p, P_COLS), order_id: id }; if (p.id) await must(sb.from('ord_packages').update(row).eq('id', p.id)); else await must(sb.from('ord_packages').insert({ ...row, household_id: S.me.household_id })); }
+    toast('Saved'); await load(); render(); viewSheet(id);
+  };
+}
+const gapText = g => g.kind === 'charges' ? `The lines on the receipt add up to ${usd(Math.abs(g.off))} ${g.off < 0 ? 'less' : 'more'} than what was paid.` : `The payments add up to ${usd(Math.abs(g.off))} ${g.off < 0 ? 'less' : 'more'} than the total.`;
+
+function viewSheet(id) {
+  const o = S.orders.find(x => x.id === id); if (!o) return;
+  const g = gap(o), todo = (o.todo || []).map(k => NEED[k]).filter(Boolean), dl = (k, v) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '';
+  openSheet(o.title || o.store + ' order', `${todo.length ? `<div class="note">Still needs ${esc(todo.join(' and '))}. Tap Edit to add it.</div>` : ''}
+    ${g ? `<div class="note">${esc(gapText(g))}<label>What explains it?<input id="gapnote" placeholder="Discount the email left out"></label><div class="acts" style="margin-bottom:0"><button class="btn" data-act="cleargap" data-id="${o.id}">Clear warning</button></div></div>` : ''}
+    <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${o.flag ? dl('Status', STATE[o.flag][1]) : ''}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>
+    ${packsOf(o).map((p, i, a) => `<fieldset><legend>${esc(a.length > 1 ? p.label || 'Package ' + (i + 1) : 'Delivery')}</legend><dl>${dl('Status', p.received_at ? 'Received ' + full(p.received_at) : { ordered: 'Not shipped yet', shipped: 'On the way', out: 'Out for delivery', delivered: 'Delivered' }[p.status])}${dl("Store's estimate", p.est_to ? (p.est_from && p.est_from !== p.est_to ? day(p.est_from) + ' – ' : '') + day(p.est_to) : '')}${dl('Tracking says', p.track_date ? (p.track_deadline ? 'by ' : '') + day(p.track_date) : '')}${dl('Latest', [p.last_event, p.last_event_at].filter(Boolean).join(', '))}${dl('Tracking', p.tracking ? [p.carrier, p.tracking].filter(Boolean).join(' ') : '')}</dl>
+      <div class="acts">${p.received_at ? `<button class="btn" data-ungot="${p.id}">Not received</button>` : `<button class="btn main" data-got="${p.id}">Received</button>`}${p.tracking ? `<a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a>` : ''}</div></fieldset>`).join('')}`,
+    `<button class="btn bad" data-act="delorder" data-id="${o.id}">Delete</button><button class="btn main" data-act="edit" data-id="${o.id}">Edit</button>`);
+}
+function mergeSheet(old, add) {
+  openSheet('You already have this order', `<p><b>${esc(old.title)}</b><br><span class="muted">${esc([old.store, old.order_number].join(' · '))}</span></p><p>This will only fill in details that are missing. Anything you've already entered stays as it is.</p>`,
+    `<button class="btn" data-act="skip">Skip</button><button class="btn main" data-act="save">Fill in the gaps</button>`);
+  S.onSave = async () => { await saveMerge(old, add); toast('Updated'); await load(); next(); };
+}
+// A tracking number, tracking page or shipping email: update what we have, or choose the order it belongs to
+function suggest(pkg) {
+  const c = pkg.created_on || P.today();
+  return S.packages.filter(p => !p.received_at && !p.tracking && orderOf(p) && !orderOf(p).flag && !(pkg.created_on && orderOf(p).purchase_date && orderOf(p).purchase_date > c))
+    .map(p => ({ p, o: orderOf(p) })).sort((a, b) => Math.abs(P.daysBetween(a.o.purchase_date || '2000-01-01', c)) - Math.abs(P.daysBetween(b.o.purchase_date || '2000-01-01', c)));
+}
+const pkgUpdate = (was, a) => { const u = {}; for (const k of ['carrier', 'tracking', 'track_date', 'last_event', 'last_event_at']) if (a[k]) u[k] = a[k]; if (a.track_date) u.track_deadline = !!a.track_deadline; if (a.est_to && !a.track_date && was.tracking) { u.track_date = a.est_to; u.track_deadline = false; } else if (a.est_to && !was.est_to) { u.est_from = a.est_from; u.est_to = a.est_to; } if (a.status !== 'ordered') u.status = a.status; return u; };
+function packageSheet(r) {
+  const a = r.pkg, known = a.tracking && S.packages.find(p => p.tracking === a.tracking), ord = r.order_number && S.orders.find(o => o.order_number === r.order_number);
+  const mine = ord ? packsOf(ord) : [], open = mine.filter(p => !p.received_at), sole = known || (open.length === 1 ? open[0] : null);
+  const desc = `<dl>${a.tracking ? `<dt>Tracking</dt><dd>${esc([a.carrier, a.tracking].filter(Boolean).join(' '))}</dd>` : ''}${r.order_number ? `<dt>Order number</dt><dd>${esc(r.order_number)}</dd>` : ''}${a.track_date || a.est_to ? `<dt>Arrives</dt><dd>${a.track_deadline ? 'by ' : ''}${day(a.track_date || a.est_to)}</dd>` : ''}${a.last_event ? `<dt>Latest</dt><dd>${esc(a.last_event)}, ${esc(a.last_event_at)}</dd>` : ''}</dl>`;
+  if (sole) {
+    const o = orderOf(sole);
+    openSheet('Update this package', `${desc}<p>This matches <b>${esc((o && o.title) || sole.label || 'a saved package')}</b>.</p>`, `<button class="btn" data-act="skip">Skip</button><button class="btn main" data-act="save">Update</button>`);
+    S.onSave = async () => { await must(sb.from('ord_packages').update(pkgUpdate(sole, a)).eq('id', sole.id)); toast('Updated'); await load(); next(); };
+    return;
+  }
+  const opts = ord && open.length ? open.map(p => ({ p, o: ord })) : suggest(a);
+  openSheet('Which order is this for?', `${desc}<label>Order<select id="pto">${opts.map(({ p, o }) => `<option value="${p.id}">${esc(((packsOf(o).length > 1 && p.label) || o.title || o.store).slice(0, 60))} (${esc(o.store)}${o.purchase_date ? ', ' + day(o.purchase_date, { month: 'short', day: 'numeric' }) : ''})</option>`).join('')}<option value="alone">Not one of my orders (name it)</option><option value="later" ${opts.length ? '' : 'selected'}>Decide later</option></select></label>
+    <label id="pname" hidden>Name <span class="hint">such as Work laptop</span><input name="plabel"></label>`, `<button class="btn" data-act="skip">Skip</button><button class="btn main" data-act="save">Save</button>`);
+  S.onSave = async () => {
+    const to = $('#pto').value, nm = $('[name=plabel]').value.trim();
+    if (to === 'alone' && !nm) { $('[name=plabel]').focus(); return toast('Give it a name first.'); }
+    const t = opts.find(x => x.p.id === to);
+    if (t) await must(sb.from('ord_packages').update(pkgUpdate(t.p, a)).eq('id', t.p.id));
+    else await must(sb.from('ord_packages').insert({ ...pick(a, P_COLS), label: to === 'alone' ? nm : '', household_id: S.me.household_id }));
+    toast('Saved'); await load(); next();
+  };
+}
+function looseSheet(p) {
+  const opts = suggest({});
+  openSheet(p.label || 'Unmatched package', `<dl><dt>Tracking</dt><dd>${esc([p.carrier, p.tracking].filter(Boolean).join(' ') || 'None')}</dd>${due(p) ? `<dt>Arrives</dt><dd>${p.track_deadline ? 'by ' : ''}${day(due(p))}</dd>` : ''}${p.last_event ? `<dt>Latest</dt><dd>${esc(p.last_event)}</dd>` : ''}</dl>
+    ${p.tracking ? `<div class="acts"><a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a></div>` : ''}
+    <label>Order<select id="pto"><option value="alone">Not one of my orders</option>${opts.map(({ p: x, o }) => `<option value="${x.id}">${esc((o.title || o.store).slice(0, 60))} (${esc(o.store)})</option>`).join('')}</select></label><label id="pname">Name <span class="hint">such as Work laptop</span><input name="plabel" value="${esc(p.label)}"></label>`,
+    `<button class="btn bad" data-act="delpack" data-id="${p.id}">Delete</button><button class="btn main" data-act="save">Save</button>`);
+  S.onSave = async () => {
+    const t = opts.find(x => x.p.id === $('#pto').value), nm = $('[name=plabel]').value.trim();
+    if (t) { await must(sb.from('ord_packages').delete().eq('id', p.id)); try { await must(sb.from('ord_packages').update(pkgUpdate(t.p, p)).eq('id', t.p.id)); } catch (e) { await sb.from('ord_packages').insert({ ...pick(p, P_COLS), household_id: S.me.household_id }); throw e; } }
+    else { if (!nm) return toast('Give it a name first.'); await must(sb.from('ord_packages').update({ label: nm }).eq('id', p.id)); }
+    toast('Saved'); closeSheet(); await refresh();
+  };
+}
+
+/* ---------- more: import, people, backup ---------- */
+function vMore() {
+  const owner = S.me.role === 'owner';
+  return `<div class="card"><h2>Import from Reminders</h2><p class="muted small">Paste the text from your Reminders export, or choose the file. You'll see a count before anything is saved, and orders you already have are only filled in, never doubled.</p>
+    <label for="rem">Reminders text<textarea id="rem"></textarea></label><div class="acts"><button class="btn main" data-act="remcheck">Check it</button><label class="btn" style="margin:0">Choose a file<input type="file" id="remfile" accept=".txt,text/plain" hidden></label></div><div id="remout"></div></div>
+  <div class="card"><h2>People</h2>${S.members.map(m => `<p><b>${esc(m.name || 'No name')}</b>${m.user_id === S.user.id ? ' (you)' : ''}<br><span class="muted small">${esc((m.emails || []).join(', '))}</span>${owner && m.role !== 'owner' ? `<br><button class="btn bad" data-remove="${m.user_id}" style="margin-top:6px">Remove</button>` : ''}</p>`).join('')}
+    <label>Your name<input id="myname" value="${esc(S.me.name)}"></label><label>Email addresses you order with <span class="hint">separated by commas</span><input id="myemails" autocapitalize="off" value="${esc((S.me.emails || []).join(', '))}"></label>
+    <div class="acts"><button class="btn" data-act="saveme">Save</button>${owner ? '<button class="btn" data-act="invite">Invite someone</button>' : ''}</div><div id="inv"></div></div>
+  <div class="card"><h2>Your data</h2><div class="acts"><button class="btn" data-act="backup">Download everything</button><button class="btn" data-act="signout">Sign out</button></div></div>`;
+}
+let remGood = [];
+function remCheck() {
+  const { good, bad } = P.readReminders($('#rem').value), seen = new Map(), key = o => o.order_number ? o.store.toLowerCase() + '|' + o.order_number : [o.store.toLowerCase(), o.purchase_date, o.total, o.title].join('|');
+  const loose = new Set(S.orders.filter(o => !o.order_number).map(key)); let dup = 0;
+  for (const o of good) { const k = key(o); if (seen.has(k) || (!o.order_number && loose.has(k))) dup++; else seen.set(k, o); }
+  remGood = [...seen.values()]; const have = remGood.filter(findSame).length;
+  $('#remout').innerHTML = good.length || bad.length ? `<div class="note info">${remGood.length - have} new, ${have} you already have, ${dup} repeats skipped, ${bad.length} not recognized.</div>
+    ${remGood[0] ? `<p class="small muted">First one: ${esc([remGood[0].store, remGood[0].order_number || 'no order number', full(remGood[0].purchase_date), usd(remGood[0].total), remGood[0].title].filter(Boolean).join(' · '))}</p>` : ''}
+    ${bad.length ? `<details><summary>Show the ones not recognized</summary><p class="small" style="white-space:pre-line">${esc(bad.slice(0, 100).join('\n\n'))}</p></details>` : ''}
+    ${remGood.length ? `<div class="acts"><button class="btn main" data-act="remgo">Import ${remGood.length}</button></div>` : ''}` : '<p class="muted">Paste your reminders first.</p>';
+}
+async function remImport(btn) {
+  let n = 0, bad = 0; const fresh = remGood.filter(o => !findSame(o)), old = remGood.filter(findSame), H = S.me.household_id;
+  for (let i = 0; i < fresh.length; i += 100) {
+    const part = fresh.slice(i, i + 100).map(o => ({ ...o, id: crypto.randomUUID() }));
+    try {
+      await must(sb.from('ord_orders').insert(part.map(o => ({ ...pick(o, O_COLS), id: o.id, source: 'reminders', household_id: H }))));
+      try { await must(sb.from('ord_packages').insert(part.flatMap(o => o.packages.map(p => ({ ...pick(settle(o, p), P_COLS), order_id: o.id, household_id: H }))))); }
+      catch (e) { await must(sb.from('ord_orders').delete().in('id', part.map(o => o.id))); throw e; }
+      n += part.length;
+    } catch { for (const o of part) { try { await saveNew(o, 'reminders'); n++; } catch { bad++; } } }
+    btn.textContent = `Saved ${n} of ${remGood.length}`;
+  }
+  for (const o of old) { try { await saveMerge(findSame(o), o); n++; } catch { bad++; } }
+  await refresh(); $('#remout').innerHTML = `<div class="note info">${n} imported${bad ? `, ${bad} could not be saved` : ''}.</div>`; remGood = [];
+}
+
+/* ---------- sign in ---------- */
+function vAuth(mode = 'in', msg = '') {
+  document.body.classList.add('auth-on'); $('#state').textContent = '';
+  const T = { in: 'Sign in', up: 'Create your account', join: 'Join a household', pw: 'Choose a new password' }[mode];
+  $('#main').innerHTML = `<div class="card auth"><h1>${T}</h1>${msg ? `<div class="note">${esc(msg)}</div>` : ''}<form id="af" data-mode="${mode}">
+    ${mode === 'join' ? '<p>Enter the invite code from the person who runs this list.</p><label>Your name<input name="name" required maxlength="40"></label><label>Invite code<input name="code" required autocapitalize="characters" autocomplete="off"></label>' : ''}
+    ${mode === 'in' || mode === 'up' ? '<label>Email<input type="email" name="email" autocomplete="email" required></label>' : ''}
+    ${mode !== 'join' ? `<label>Password<input type="password" name="pw" minlength="6" required autocomplete="${mode === 'in' ? 'current-password' : 'new-password'}"></label>` : ''}
+    <button class="btn main" style="width:100%">${mode === 'join' ? 'Join' : mode === 'pw' ? 'Save' : T}</button></form>
+    <p class="small" style="margin-top:14px">${mode === 'in' ? '<a href="#" data-auth="up">Create an account</a> · <a href="#" data-auth="forgot">Forgot password?</a>' : mode === 'up' ? '<a href="#" data-auth="in">I already have an account</a>' : mode === 'join' ? '<a href="#" data-act="signout">Sign out</a>' : ''}</p></div>`;
+}
+document.addEventListener('submit', async e => {
+  e.preventDefault(); if (e.target.id !== 'af') return;
+  const f = e.target, mode = f.dataset.mode, b = $('button', f); b.disabled = true;
+  try {
+    const back = location.origin + location.pathname;
+    if (mode === 'in') { const { error } = await sb.auth.signInWithPassword({ email: f.email.value.trim(), password: f.pw.value }); if (error) throw error; }
+    if (mode === 'up') { const { data, error } = await sb.auth.signUp({ email: f.email.value.trim(), password: f.pw.value, options: { emailRedirectTo: back } }); if (error) throw error; if (!data.session) return vAuth('in', 'Check your email for a confirmation link, then come back here and sign in.'); }
+    if (mode === 'pw') { const { error } = await sb.auth.updateUser({ password: f.pw.value }); if (error) throw error; await start(); }
+    if (mode === 'join') { await must(sb.rpc('ord_join', { p_code: f.elements.code.value, p_name: f.elements.name.value })); await start(); }
+  } catch (err) { b.disabled = false; vAuth(mode, /Invalid login/i.test(err.message) ? 'Wrong email or password.' : /not confirmed/i.test(err.message) ? 'Tap the confirmation link in your email first.' : friendly(err)); }
+});
+async function start() {
+  try { await load(); } catch (e) { document.body.classList.remove('auth-on'); $('#main').innerHTML = `<p class="empty">${esc(friendly(e))}</p><button class="btn" data-act="reload">Try again</button>`; return; }
+  if (!S.me) return vAuth('join');
+  document.body.classList.remove('auth-on'); render();
+}
+
+/* ---------- wiring ---------- */
+function render() {
+  if (!S.me) return;
+  $$('#nav button').forEach(b => { const on = b.dataset.tab === S.tab; b.classList.toggle('on', on); on ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'); });
+  $('#main').innerHTML = { board: vBoard, all: vAll, add: vAdd, more: vMore }[S.tab]();
+}
+async function copy(t) { try { await navigator.clipboard.writeText(t); toast('Copied'); } catch { openSheet('Copy this', `<textarea class="big" readonly>${esc(t)}</textarea>`); $('textarea', sheet).select(); } }
+const ACT = {
+  close: () => { S.queue = []; closeSheet(); render(); }, back: b => { closeSheet(); }, skip: () => next(),
+  read: () => readText($('#paste').value), blank: () => { S.queue = []; editSheet(P.base('', null, P.today()), null, 'manual'); },
+  more: () => { S.more += 100; $('#res').innerHTML = results(); }, edit: b => editSheet(S.orders.find(o => o.id === b.dataset.id), b.dataset.id), save: () => S.onSave && S.onSave(),
+  addpay: () => $('#pays').insertAdjacentHTML('beforeend', payRow({})), delpay: b => b.closest('.pay').remove(),
+  addpack: () => { const n = $$('.pk').length; $('#packs').insertAdjacentHTML('beforeend', packBox(P.pack({}), n, n + 1)); },
+  cleargap: async b => { const v = $('#gapnote').value.trim(); if (!v) { $('#gapnote').focus(); return toast('Add a short reason first.'); } await must(sb.from('ord_orders').update({ mismatch_note: v }).eq('id', b.dataset.id)); await refresh(); viewSheet(b.dataset.id); },
+  delorder: async b => { if (!confirm('Delete this order and its packages? This cannot be undone.')) return; await must(sb.from('ord_orders').delete().eq('id', b.dataset.id)); closeSheet(); await refresh(); toast('Deleted'); },
+  delpack: async b => { if (!confirm('Delete this package? This cannot be undone.')) return; await must(sb.from('ord_packages').delete().eq('id', b.dataset.id)); closeSheet(); await refresh(); toast('Deleted'); },
+  remcheck: remCheck, remgo: b => remImport(b),
+  saveme: async () => { await must(sb.from('ord_members').update({ name: $('#myname').value.trim(), emails: $('#myemails').value.toLowerCase().split(/[,\s]+/).filter(x => x.includes('@')) }).eq('user_id', S.user.id)); await refresh(); toast('Saved'); },
+  invite: async () => { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', c = [...crypto.getRandomValues(new Uint32Array(10))].map(n => a[n % a.length]).join(''); await must(sb.from('ord_invites').insert({ code: c, household_id: S.me.household_id })); $('#inv').innerHTML = `<div class="note info">Invite code: <b>${c}</b><br>Works once, for 7 days. They open this site, create an account, then enter it.</div>`; },
+  backup: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify({ orders: S.orders, packages: S.packages }, null, 1)], { type: 'application/json' })); a.download = `orders-${P.today()}.json`; a.click(); },
+  signout: async () => { try { localStorage.removeItem(cacheKey()); } catch { } await sb.auth.signOut(); location.reload(); }, reload: () => location.reload()
+};
+document.addEventListener('click', async e => {
+  const b = e.target.closest('button,[data-auth],[data-act]'); if (!b) return; const d = b.dataset;
+  if (d.auth) {
+    e.preventDefault(); if (d.auth !== 'forgot') return vAuth(d.auth);
+    const em = $('#af [name=email]').value.trim(); if (!em) return vAuth('in', 'Type your email above first, then tap Forgot password.');
+    await sb.auth.resetPasswordForEmail(em, { redirectTo: location.origin + location.pathname }); return vAuth('in', 'If that email has an account, a reset link is on its way.');
+  }
+  if (d.tab) { S.tab = d.tab; S.more = 60; render(); return scrollTo(0, 0); }
+  if (d.open) return viewSheet(d.open);
+  if (d.pack) return looseSheet(S.packages.find(p => p.id === d.pack));
+  const run = async fn => { b.disabled = true; try { await fn(); } catch (err) { toast(friendly(err)); } finally { b.disabled = false; } };
+  if (d.act && ACT[d.act]) { if (b.tagName === 'A') e.preventDefault(); return run(() => ACT[d.act](b)); }
+  if (d.got || d.ungot) return run(async () => {
+    const id = d.got || d.ungot, p = S.packages.find(x => x.id === id);
+    await must(sb.from('ord_packages').update({ received_at: d.got ? P.today() : null }).eq('id', id)); await refresh();
+    if (sheet.open && p.order_id) viewSheet(p.order_id); toast(d.got ? 'Marked received' : 'Moved back to open');
+  });
+  if (d.copy) { const u = S.unread.find(x => x.id === d.copy); return copy(`ORDERS APP: couldn't read this\nReason: ${u.reason}\nSaved: ${u.created_at}\n---\n${u.body}`); }
+  if (d.again) return run(async () => { const u = S.unread.find(x => x.id === d.again), r = P.read(u.body); if (r.type === 'unknown') return toast("Still can't read this one."); await must(sb.from('ord_unread').delete().eq('id', u.id)); await load(); S.queue = [{ ...r, raw: u.body }]; next(); });
+  if (d.drop) return run(async () => { await must(sb.from('ord_unread').delete().eq('id', d.drop)); await refresh(); });
+  if (d.remove) return run(async () => { if (!confirm('Remove this person? They will no longer see the list.')) return; await must(sb.from('ord_members').delete().eq('user_id', d.remove)); await refresh(); });
+});
+document.addEventListener('input', e => { if (e.target.id === 'q') { S.q = e.target.value; S.more = 60; $('#res').innerHTML = results(); } });
+document.addEventListener('change', async e => {
+  const t = e.target;
+  if (t.id === 'fs') { S.store = t.value; $('#res').innerHTML = results(); }
+  if (t.id === 'ft') { S.status = t.value; $('#res').innerHTML = results(); }
+  if (t.id === 'shot' && t.files.length) { await readShots([...t.files]); t.value = ''; }
+  if (t.id === 'remfile' && t.files[0]) { $('#rem').value = await t.files[0].text(); remCheck(); }
+  if (t.id === 'pto') $('#pname').hidden = t.value !== 'alone';
+});
+sheet.addEventListener('cancel', () => { S.queue = []; setTimeout(render); });
+const idle = () => !sheet.open && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) && !($('#paste') && $('#paste').value) && !($('#rem') && $('#rem').value);
+addEventListener('focus', () => { if (S.me && Date.now() - (S.at || 0) > 30000 && idle()) refresh().catch(() => { }); });
+addEventListener('online', () => { if (S.me && idle()) refresh().catch(() => { }); });
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
+(async () => {
+  if (!sb) { $('#main').innerHTML = '<p class="empty">Couldn\'t load the app. Check your connection and reload.</p>'; return; }
+  let going = null;
+  sb.auth.onAuthStateChange((ev, s) => {
+    if (ev === 'PASSWORD_RECOVERY') { S.user = s.user; going = 'pw'; return vAuth('pw'); }
+    if (s && s.user && going !== s.user.id && going !== 'pw') { going = s.user.id; S.user = s.user; setTimeout(start); }
+  });
+  const { data } = await sb.auth.getSession(); if (!data.session && !going) vAuth('in');
+})();
