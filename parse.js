@@ -11,13 +11,13 @@
   const addDays = (s, n) => new Date(toUTC(s) + n * 864e5).toISOString().slice(0, 10);
   const daysBetween = (a, b) => Math.round((toUTC(b) - toUTC(a)) / 864e5);
   const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
-  const money = s => { const m = String(s).replace(/,/g, '').match(/(-)?\s*\$\s*(-)?(\d+(?:\.\d{1,2})?)/); return m ? (m[1] || m[2] ? -1 : 1) * Number(m[3]) : null; };
+  const money = s => { const m = String(s).replace(/,/g, '').match(/(-)?\s*\$\s*(-)?(\d+(?:\.\d{1,2})?|\.\d{1,2})/); return m ? (m[1] || m[2] ? -1 : 1) * Number(m[3]) : null; };
   const cents = n => Math.round(Number(n || 0) * 100);
 
   function clean(t) {
-    return String(t || '').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').replace(/[\u00a0\u2007\u202f]/g, ' ').replace(/\r\n?/g, '\n');
+    return String(t || '').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').replace(/[\u00a0\u2007\u202f]/g, ' ').replace(/\r\n?|[\u2028\u2029\u0085\u000b]/g, '\n');
   }
-  const linesOf = t => t.split('\n').map(x => x.trim()).filter(Boolean);
+  const linesOf = t => t.split(/[\n\u2028\u2029\u0085\u000b]/).map(x => x.trim()).filter(Boolean);
 
   // One date out of a piece of text. ref = the day the text was written, used when the year or month is missing.
   function readDate(s, ref) {
@@ -251,10 +251,10 @@
   // "$53.04 ($40 gift card and $13.04)" -> total + how it was paid
   function readPaid(l) {
     const total = money(l); if (total == null) return null;
-    const how = s => /gift|\bgc\b/i.test(s) ? 'Gift card' : /cash/i.test(s) ? 'Cash' : /paypal/i.test(s) ? 'PayPal' : /wallet|balance/i.test(s) ? 'Wallet' : /credit/i.test(s) && !/card/i.test(s) ? 'Store credit' : 'Card';
-    const inside = l.match(/\(([^)]*\$[^)]*)\)/);
+    const how = s => /gift|\bgc\b/i.test(s) ? 'Gift card' : /cash/i.test(s) ? 'Cash' : /paypal/i.test(s) ? 'PayPal' : /wallet|balance/i.test(s) ? 'Wallet' : /credit|promo|reward/i.test(s) && !/card/i.test(s) ? 'Store credit' : 'Card';
+    const inside = l.match(/\(([^)]*(?:\$|\d?\.\d\d)[^)]*)\)/);
     if (inside) {
-      const p = [...inside[1].matchAll(/\$[\d,.]*\d[^$]*/g)].map(m => ({ method: how(m[0]), amount: money(m[0]) }));
+      const p = inside[1].split(/\s+(?:and|ans|&)\s+|\s*[,+]\s+/i).filter(x => /\d/.test(x)).map(x => ({ method: how(x), amount: money(/\$/.test(x) ? x : x.replace(/(\d*\.?\d+)/, '$$$1')) })).filter(x => x.amount != null);
       if (p.length === 1 && cents(p[0].amount) < cents(total)) p.push({ method: p[0].method === 'Card' ? 'Gift card' : 'Card', amount: (cents(total) - cents(p[0].amount)) / 100 });
       return { total, payments: p };
     }
@@ -283,7 +283,7 @@
       const n = number(l); if (n) { if (!r.order_number) { r.order_number = n; continue; } if (n === r.order_number) continue; }
       const dm = l.replace(/^(?:ordered|purchased|bought|order date|purchase date|date)\s*(?:on)?\s*:?\s*/i, '');
       if (!r.purchase_date && (/^\d{1,2}\/\d{1,2}\/\d{2,4}\.?$/.test(dm) || new RegExp('^(?:[a-z]{3,9},?\\s+)?' + MON + '\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?,?\\s+\\d{4}\\.?$', 'i').test(dm))) { const d = readDate(dm); if (d) { r.purchase_date = d; continue; } }
-      if (r.total == null && /^(?:(?:order |grand )?total|paid|amount|cost|price)?\s*:?\s*\$\s*\d/i.test(l)) { const p = readPaid(l); r.total = p.total; r.payments = p.payments; continue; }
+      if (r.total == null && /^(?:(?:order |grand )?total|paid|amount|cost|price)?\s*:?\s*\$\s*\.?\d/i.test(l) && !isNote(l) && isPrice(l)) { const p = readPaid(l); r.total = p.total; r.payments = p.payments; continue; }
       rest.push(l);
     }
     r.store = cleanStore(r.store);
@@ -297,9 +297,68 @@
     if (r.total != null && r.payments.length && r.payments.reduce((a, p) => a + cents(p.amount), 0) !== cents(r.total)) r.todo.push('payment');
     return r;
   }
+  // A line that is only a price, with or without how it was paid. "$100 Apple gift card" is something bought, not a price.
+  const isPrice = l => /^(?:(?:order |grand )?total|paid|amount|cost|price)?\s*:?\s*\$\s*[\d,]*\.?\d+\s*(?:\(.*\)?|(?:prepaid |visa |amazon )?(?:gift ?card|gc|cash|courtesy credit|promo credit|store credit|paypal|credit card|after .*))?\.?$/i.test(l) && !/^\$\d+ gift ?cards?$/i.test(l);
+  // Updates about the order (refunds, returns, calls) as opposed to what was bought
+  const DATED = /^\*{0,2}\s*\d{1,2}\/\d{1,2}\/\d{2,4}\s*[-\u2013:]?\s*\S/;
+  const NOTE = new RegExp([
+    '\\brefund(?:ed|s|ing)?\\b', '^(?:items? |order |orders |package |product |one part |return )?(?:was |were |is |has been |have been )?(?:returned|cancell?ed|replaced)\\b', '\\b(?:was|were) (?:cancell?ed|returned|replaced|refunded)\\b', '\\bwill be (?:cancell?ed|mailed|refunded|sent|billed)\\b',
+    '^(?:still )?(?:expecting|awaiting|waiting|missing \\$|requested|returning|called|contact(?:ed)? (?:them|customer|amazon)|emailed|mailed|to receive|should receive|will receive|ended up|awarded|redeemed|used (?:a )?\\$|did not|came (?:damaged|with \\$)|arrived|need(?:s)? |sent )', '^(?:also )?received\\b', '^replacement received',
+    '^(?:order|package|purchase|product|phones?|cups|shoes|pictures|album|two items|they|email|price|issue|item|return|amazon provided|amazon refunded|employee|comes with|purchased with|paid|no charge|net cost|total\\b|estimated|ships on|pickup|free [\\d-]+ ?day) ?.*\\b(?:arriv\\w*|deliver\\w*|earned|charged?|shipped|promo|credit|store|did not|didn.t|bring|price match|days?|damaged|gift card|gift cards|paypal|\\d+/\\d+|\\$[\\d.,]+)\\b',
+    '\\bdid(?: not|n.t) (?:arrive|work|fit)\\b', '\\bprice match\\b', '\\bpaid on \\d', '\\bcredit (?:should|shows|applied)\\b', '\\brebate\\b', '\\bscorecard (?:points|reward)', '^\\*\\*?', '^\\$[\\d.,]+ (?:promo received|promo credit for|credit|no rush|courtesy credit for|to be received)', '^(?:a|the) .*\\b(?:will be|has been) ', '\\b(?:my funds|guaranteed delivery|cash back|bill,)\\b', '^also a \\$', '^no need\\b', '^picked up on', '^\\(\\d{3}\\) ?\\d{3}-\\d{4}$', '^(?:1-)?\\d{3}-\\d{3}-\\d{4}$', '^net cost', '^(?:total|subtotal)\\s*[-:]', '^ships on\\b', '\\b(?:case|file|account) (?:number|id)\\b', '^https?:', '^new order number', '^(?:back to|used towards|spent balance|check mailed|points were|not able to|offered|laser)', '^replacement (?:one |shirt ordered)', '\\b(?:lost package|need to call|if we call|billed to the account|will arrive in)\\b', '^requested \\d'
+  ].join('|'), 'i');
+  const isNote = l => DATED.test(l) || NOTE.test(l);
+  const AMZ = /\b(1\s?\d{2}-\d{7}-\d{7})\b/;
+  // An order number on its own line. "2x", "12 Pack" and sizes are not order numbers.
+  function numberLine(l, store) {
+    let m = l.match(new RegExp('^' + LABEL + '\\s*[:#]+\\s*(.*)$', 'i'));
+    if (m) { const v = m[1].replace(AMZ, x => x.replace(/\s/g, '')).trim(); return !v ? { num: '', sure: true } : /^\S+$/.test(v) || /^[\w-]+(?:\s*,\s*[\w-]+)+$/.test(v) ? { num: v, sure: true } : null; }
+    if ((m = l.match(/^#?(1\d{2}-\d{7}-\d{7})\b\s*(.*)$/))) return { num: m[1], sure: true, more: m[2] };
+    const t = l.replace(/^#\s*/, '');
+    if (/^(?:meh|morningsave)$/i.test(store) && /^[a-z]+(?:-[a-z]+){2,3}$/.test(t)) return { num: t, sure: true };
+    if (!/^[A-Za-z0-9][\w.-]*$/.test(t) || /^(?:1-)?\d{3}-\d{3}-\d{4}$/.test(t) || /^\d+x$/i.test(t) || /^\d{1,2}[.-]\d{1,2}[.-]\d{2,4}$/.test(t)) return null;
+    const digits = (t.match(/\d/g) || []).length;
+    return digits >= 6 || (digits >= 4 && /^[\d-]+$/.test(t)) || (digits >= 3 && t.length >= 6 && /^[A-Z0-9-]+$/.test(t)) || /^[a-z]{2,4}\d{5,}$/.test(t) ? { num: t, sure: digits >= 8 && /-/.test(t) } : null;
+  }
+  const dateLine = l => { const d = l.replace(/^(?:ordered|purchased|bought|order date|purchase date|date)\s*(?:on)?\s*:?\s*/i, ''); return /^\d{1,2}\/\d{1,2}\/\d{2,4}\.?$/.test(d) || new RegExp('^(?:[a-z]{3,9},?\\s+)?' + MON + '\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?,?\\s*\\d{4}\\.?$', 'i').test(d) ? readDate(d.replace(/,(\d{4})/, ', $1')) : null; };
+
+  // Sort an imported entry's text into number, date, price, items and notes. One entry can hold several orders.
+  function sortEntry(o) {
+    const first = Object.assign({}, o, { payments: o.payments || [], rest: [], said: [] }), out = [first]; let cur = first;
+    const q = linesOf(o.items || '').slice();
+    while (q.length) {
+      const l = q.shift().replace(/^(?=\.\d{2}(?:\s|$))/, '$'), n = numberLine(l, o.store);
+      if (n) {
+        if (!n.num) { if (q.length && numberLine(q[0], o.store)) continue; cur.said.push(l); continue; }
+        if (n.more) q.unshift(...n.more.replace(/^(\d{1,2}\/\d{1,2}\/\d{2,4})\s+/, '$1\n').replace(/^((?:.*\n)?\$[\d,.]+(?:\s*\([^)]*\))?)\s+/, '$1\n').split('\n'));
+        if (!cur.order_number) { cur.order_number = n.num; continue; }
+        if (cur.order_number.split(', ').includes(n.num)) continue;
+        if (cur !== first && !cur.rest.length && cur.total == null && !cur.purchase_date) { cur.order_number += ', ' + n.num; continue; }
+        if (n.sure) { cur = Object.assign(base(o.store, n.num, null), { rest: [], said: [], extra: true }); out.push(cur); continue; }
+        cur.said.push('Other number: ' + n.num); continue;
+      }
+      const d = dateLine(l); if (d) { if (!cur.purchase_date) cur.purchase_date = d; else if (cur.purchase_date !== d) cur.said.push(l); continue; }
+      if (/^free(?:\s*\(.*\)|\s+after .*)?\.?$/i.test(l)) { if (cur.total == null) cur.total = 0; cur.said.push(l); continue; }
+      if (isPrice(l)) { if (cur.total == null) { const p = readPaid(l); cur.total = p.total; cur.payments = p.payments; } else if (cents(cur.total) !== cents(money(l)) || /\(/.test(l)) cur.said.push(l); continue; }
+      // after an update, another full sentence is usually more of the same update
+      (isNote(l) || (cur.said.length && /^[A-Z].{24,}\.$/.test(l) && /\b(?:was|were|is|are|will|have|has|need|should|to)\b/.test(l)) ? cur.said : cur.rest).push(l);
+    }
+    // a second number with nothing bought under it is a case or reference number, not another order
+    for (let i = out.length - 1; i > 0; i--) if (!out[i].rest.length && out[i].total == null) { out[i - 1].said.push('Other number: ' + out[i].order_number, ...out[i].said); out.splice(i, 1); }
+    return out.map(x => {
+      const items = x.rest.join('\n'), said = x.said.filter(t => !(x.notes || '').includes(t));
+      const r = Object.assign({}, x, { items, title: short([x.rest.join(' ')]) || o.store + ' order', notes: [x.notes, ...said].filter(Boolean).join('\n') });
+      if (x.extra && !r.purchase_date) r.purchase_date = first.purchase_date;
+      if (r.order_number || r.total != null) r.todo = (r.todo || []).filter(k => k !== 'check');
+      delete r.rest; delete r.said; return r;
+    });
+  }
   function readReminders(raw) {
     const blocks = clean(raw).split(/^\s*={3,}\s*$/m).map(b => b.trim()).filter(Boolean), good = [], bad = [];
-    for (const b of blocks) { const r = reminder(b); r ? good.push(r) : bad.push(b); }
+    for (const b of blocks) {
+      const r = reminder(b); if (!r) { bad.push(b); continue; }
+      good.push(...sortEntry(r).map(x => { if (!x.packages || !x.packages.length) x.packages = r.packages.map(p => Object.assign({}, p, { tracking: null, carrier: null })); delete x.extra; return x; }));
+    }
     return { good, bad };
   }
 
@@ -338,5 +397,5 @@
       .replace(/\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b/g, '[phone removed]');
   }
 
-  root.OrderParse = { read, readMany, readReminders, reminder, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents };
+  root.OrderParse = { read, readMany, readReminders, reminder, sortEntry, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

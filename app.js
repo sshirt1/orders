@@ -309,12 +309,50 @@ function looseSheet(p) {
 /* ---------- more: import, people, backup ---------- */
 function vMore() {
   const owner = S.me.role === 'owner';
-  return `<div class="card"><h2>Import from Reminders</h2><p class="muted small">Paste the text from your Reminders export, or choose the file. You'll see a count before anything is saved, and orders you already have are only filled in, never doubled.</p>
+  return `${vTidy()}<div class="card"><h2>Import from Reminders</h2><p class="muted small">Paste the text from your Reminders export, or choose the file. You'll see a count before anything is saved, and orders you already have are only filled in, never doubled.</p>
     <label for="rem">Reminders text<textarea id="rem"></textarea></label><div class="acts"><button class="btn main" data-act="remcheck">Check it</button><label class="btn" style="margin:0">Choose a file<input type="file" id="remfile" accept=".txt,text/plain" hidden></label></div><div id="remout"></div></div>
   <div class="card"><h2>People</h2>${S.members.map(m => `<p><b>${esc(m.name || 'No name')}</b>${m.user_id === S.user.id ? ' (you)' : ''}<br><span class="muted small">${esc((m.emails || []).join(', '))}</span>${owner && m.role !== 'owner' ? `<br><button class="btn bad" data-remove="${m.user_id}" style="margin-top:6px">Remove</button>` : ''}</p>`).join('')}
     <label>Your name<input id="myname" value="${esc(S.me.name)}"></label><label>Email addresses you order with <span class="hint">separated by commas</span><input id="myemails" autocapitalize="off" value="${esc((S.me.emails || []).join(', '))}"></label>
     <div class="acts"><button class="btn" data-act="saveme">Save</button>${owner ? '<button class="btn" data-act="invite">Invite someone</button>' : ''}</div><div id="inv"></div></div>
   <div class="card"><h2>Your data</h2><div class="acts"><button class="btn" data-act="backup">Download everything</button><button class="btn" data-act="signout">Sign out</button></div></div>`;
+}
+// Re-sort orders that came from Reminders: numbers into the number field, updates into notes, bundled orders into their own
+function tidyPlan() {
+  const plan = [];
+  for (const o of S.orders) {
+    if (o.source !== 'reminders') continue;
+    const [f, ...extra] = P.sortEntry(o), ch = {};
+    for (const k of ['order_number', 'purchase_date', 'total', 'payments', 'items', 'title', 'notes', 'todo']) if (JSON.stringify(f[k] ?? null) !== JSON.stringify(o[k] ?? null)) ch[k] = f[k];
+    if (ch.total != null) ch.total = Number(ch.total);
+    if (!('items' in ch) && !('notes' in ch) && !('order_number' in ch) && !extra.length) continue;
+    plan.push({ o, ch, extra });
+  }
+  return plan;
+}
+async function tidyRun(btn) {
+  const plan = tidyPlan(), H = S.me.household_id; let n = 0, bad = 0, split = 0;
+  const one = async ({ o, ch, extra }) => {
+    try {
+      const p0 = packsOf(o)[0] || {};
+      for (const e of extra) {
+        const same = findSame(e);
+        if (same && same.id !== o.id) { if (same.items !== e.items) ch.notes = [ch.notes ?? o.notes, `Also covers order ${e.order_number}: ${[e.title, usd(e.total)].filter(Boolean).join(', ')}`].filter(Boolean).join('\n'); continue; }
+        const row = await saveNew({ ...e, buyer: o.buyer, packages: [P.pack({ est_from: p0.est_from || null, est_to: p0.est_to || null, received_at: p0.received_at || null })] }, 'reminders');
+        S.orders.push(row); split++;
+      }
+      await must(sb.from('ord_orders').update(ch).eq('id', o.id)); n++;
+    } catch (err) { bad++; console.error(err); }
+    btn.textContent = `Tidied ${n} of ${plan.length}`;
+  };
+  const q = plan.slice(); await Promise.all(Array.from({ length: 6 }, async () => { while (q.length) await one(q.shift()); }));
+  await refresh(); const m = `${n} orders tidied, ${split} split out into their own order${bad ? `. ${bad} could not be saved, so try again` : ''}.`; toast(m); const t = $('#tidyout'); if (t) t.textContent = m;
+}
+function vTidy() {
+  const plan = tidyPlan(); if (!plan.length) return '<p class="small muted" id="tidyout"></p>';
+  const c = k => plan.filter(x => x.ch[k] != null && x.ch[k] !== '').length, ex = plan.reduce((a, x) => a + x.extra.length, 0);
+  return `<div class="card"><h2>Tidy up imported orders</h2><p>${plan.length} orders from Reminders can be sorted better: ${c('order_number')} order numbers moved to the right place, updates such as refunds moved to Notes, and ${ex} orders that were bundled together given their own entry.</p>
+    <div class="list">${plan.filter(x => x.ch.order_number).slice(0, 3).map(({ o, ch }) => `<div class="row"><div class="open"><div class="m">${esc(o.title)}</div><div class="t">${esc(ch.title ?? o.title)}</div><div class="m">${esc(o.store)} · Order ${esc(ch.order_number)}</div></div></div>`).join('')}</div>
+    <div class="acts"><button class="btn main" data-act="tidy">Tidy up ${plan.length} orders</button></div><p class="small muted" id="tidyout">Keep this page open while it runs.</p></div>`;
 }
 let remGood = [];
 function remCheck() {
@@ -389,7 +427,7 @@ const ACT = {
   cleargap: async b => { const v = $('#gapnote').value.trim(); if (!v) { $('#gapnote').focus(); return toast('Add a short reason first.'); } await must(sb.from('ord_orders').update({ mismatch_note: v }).eq('id', b.dataset.id)); await refresh(); viewSheet(b.dataset.id); },
   delorder: async b => { if (!confirm('Delete this order and its packages? This cannot be undone.')) return; await must(sb.from('ord_orders').delete().eq('id', b.dataset.id)); closeSheet(); await refresh(); toast('Deleted'); },
   delpack: async b => { if (!confirm('Delete this package? This cannot be undone.')) return; await must(sb.from('ord_packages').delete().eq('id', b.dataset.id)); closeSheet(); await refresh(); toast('Deleted'); },
-  remcheck: remCheck, remgo: b => remImport(b),
+  tidy: b => tidyRun(b), remcheck: remCheck, remgo: b => remImport(b),
   saveme: async () => { await must(sb.from('ord_members').update({ name: $('#myname').value.trim(), emails: $('#myemails').value.toLowerCase().split(/[,\s]+/).filter(x => x.includes('@')) }).eq('user_id', S.user.id)); await refresh(); toast('Saved'); },
   invite: async () => { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', c = [...crypto.getRandomValues(new Uint32Array(10))].map(n => a[n % a.length]).join(''); await must(sb.from('ord_invites').insert({ code: c, household_id: S.me.household_id })); $('#inv').innerHTML = `<div class="note info">Invite code: <b>${c}</b><br>Works once, for 7 days. They open this site, create an account, then enter it.</div>`; },
   backup: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify({ orders: S.orders, packages: S.packages }, null, 1)], { type: 'application/json' })); a.download = `orders-${P.today()}.json`; a.click(); },
