@@ -238,6 +238,14 @@
     });
   }
 
+  // USPS's email about one package each time it moves
+  function uspsUpdate(t, ref, from) {
+    const f = findTracking(t).find(x => x.carrier === 'USPS'); if (!/@(?:[\w-]+\.)*usps\.com$/i.test(from) || !f) return null;
+    const flat = t.replace(/\s+/g, ' '), sub = ([...t.matchAll(/^\s*\*?Subject:\*?\s*(.+)$/gim)].map(m => m[1]).pop() || '').replace(/^(?:(?:fwd?|fw|re):\s*)*USPS\W*/i, '').replace(f.tracking, '').trim(), said = (flat.match(/\b(?:Your|The) (?:item|package|shipment)\b.{5,160}?(?=\s+(?:in|at)\s+[A-Z][A-Z .]+,?\s+[A-Z]{2}\b|\.\s|\s+on\s+[A-Z][a-z]+ \d|$)/) || [''])[0], words = sub + ' ' + said;
+    const st = /could not be delivered|undeliver|attempt|no access|held|alert|delay|return/i.test(words) ? 'shipped' : /\bitem delivered\b|was delivered|^delivered/i.test(words) ? 'delivered' : /out for delivery/i.test(words) ? 'out' : /awaiting item|label created|pre-shipment|not yet in (?:the )?(?:system|possession)/i.test(words) ? 'ordered' : 'shipped';
+    const eta = flat.match(/(?:Expected|Scheduled) Delivery(?: by| on)?:?\s*((?:[A-Z][a-z]+day,?\s*)?[A-Z][a-z]+ \d{1,2}(?:,? \d{4})?)/i), on = ref || today();
+    return { type: 'package', store: null, order_number: null, digest: true, pkg: pack({ carrier: 'USPS', tracking: f.tracking, status: st, track_date: st === 'delivered' ? null : eta ? readDate(eta[1], on) : st === 'out' ? on : null, last_event: 'USPS: ' + (said || sub || 'update').replace(/^(?:Your|The) (?:item|package|shipment) (?:was |is |has )?/i, '').replace(/[.\s]+$/, ''), last_event_at: on.slice(5).replace('-', '/').replace(/\b0/g, '') }) };
+  }
   // USPS Informed Delivery "Daily Digest": tracking numbers and dates for everything headed to the address
   function uspsDigest(t, ref) {
     if (!/Informed Delivery/i.test(t) || !/inbound package|Expected Today|Awaiting From Sender/i.test(t)) return null;
@@ -309,6 +317,7 @@
     const day = ref || today();
     const confirms = /thank(?:s| you) for your order|payment has been received|purchase receipt|grand total|order total/i.test(t);
     const usps = uspsDigest(t, day); if (usps) return usps;
+    const one = uspsUpdate(t, day, from); if (one) return one;
     const vin = !confirms && store === 'Vinted' && !findTracking(t).length && vintedUpdate(t, day); if (vin) return { ...vin, on: day };
     const page = !confirms && trackPage(t, day); if (page) return { type: 'package', store, order_number: orderNo(t), pkg: page };
     const ship = (!confirms || subjectOf(t)) && shipping(t, day, store); if (ship) return ship;
