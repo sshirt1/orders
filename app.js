@@ -71,6 +71,17 @@ async function saveMerge(old, add) {
   }
 }
 
+// SpeedX packages look themselves up when the app opens. The server skips any checked in the last 3 hours.
+async function autoTrack() {
+  const old = Date.now() - 3 * 3600e3, due = S.packages.some(p => { const o = orderOf(p); return p.carrier === 'SpeedX' && p.tracking && !p.received_at && p.status !== 'delivered' && !(o && (o.completed_at || o.flag)) && !(p.checked_at && Date.parse(p.checked_at) > old); });
+  if (!due || S.stale) return;
+  try { const { data, error } = await sb.functions.invoke('orders-track', { body: {} }); if (error || !data || !data.checked) return; await load(); if (!sheet.open && S.tab === 'board') render(); } catch { /* try again next time */ }
+}
+async function trackNow(id) {
+  const { data, error } = await sb.functions.invoke('orders-track', { body: { id } }); if (error) throw error;
+  if (data.checked) await refresh(); return data;
+}
+
 /* ---------- board ---------- */
 function boardGroups() {
   const T = P.today(), G = new Map(), put = (k, title, sub, p, cls) => { if (!G.has(k)) G.set(k, { k, title, sub, cls, list: [] }); G.get(k).list.push(p); };
@@ -310,7 +321,7 @@ function viewSheet(id) {
     <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', o.total == null ? 'No price recorded' : Number(o.total) === 0 ? 'Free' : usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>
     ${packsOf(o).map((p, i, a) => `<fieldset><legend>${esc(a.length > 1 ? p.label || 'Package ' + (i + 1) : 'Delivery')}</legend><dl>${dl('Status', p.received_at ? 'Received ' + full(p.received_at) : { ordered: 'Not shipped yet', shipped: 'On the way', out: 'Out for delivery', delivered: 'Delivered' }[p.status])}${dl("Store's estimate", p.est_to ? (p.est_from && p.est_from !== p.est_to ? day(p.est_from) + ' – ' : '') + day(p.est_to) : '')}${dl('Tracking says', p.track_date ? (p.track_deadline ? 'by ' : '') + day(p.track_date) : '')}${dl('Latest', [p.last_event, p.last_event_at].filter(Boolean).join(', '))}${dl('Tracking', p.tracking ? [p.carrier, p.tracking].filter(Boolean).join(' ') : '')}</dl>
       ${p.tracking || p.received_at ? '' : `<label>Tracking number<textarea class="one" rows="1" id="tn-${p.id}" autocapitalize="characters" autocomplete="off" spellcheck="false"></textarea></label><p class="small muted" style="margin:-6px 0 0">You can also paste everything from the tracking page.</p>`}
-      <div class="acts">${p.received_at ? `<button class="btn" data-ungot="${p.id}">Not received</button>` : `${p.tracking ? '' : `<button class="btn main" data-track="${p.id}">Save tracking</button>`}<button class="btn ${p.tracking ? 'main' : ''}" data-got="${p.id}">Received</button>`}${p.tracking ? `<a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a>` : ''}</div></fieldset>`).join('')}`,
+      <div class="acts">${p.received_at ? `<button class="btn" data-ungot="${p.id}">Not received</button>` : `${p.tracking ? '' : `<button class="btn main" data-track="${p.id}">Save tracking</button>`}<button class="btn ${p.tracking ? 'main' : ''}" data-got="${p.id}">Received</button>`}${p.tracking ? `<a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a>` : ''}${p.tracking && p.carrier === 'SpeedX' && !p.received_at ? `<button class="btn" data-check="${p.id}">Check now</button>` : ''}</div></fieldset>`).join('')}`,
     `<button class="btn bad" data-act="delorder" data-id="${o.id}">Delete</button><button class="btn main" data-act="edit" data-id="${o.id}">Edit</button>`);
 }
 function wrongSheet(o) {
@@ -480,8 +491,9 @@ document.addEventListener('submit', async e => {
 async function start() {
   try { await load(); } catch (e) { document.body.classList.remove('auth-on'); $('#main').innerHTML = `<p class="empty">${esc(friendly(e))}</p><button class="btn" data-act="reload">Try again</button>`; return; }
   if (!S.me) return vAuth('join');
-  document.body.classList.remove('auth-on'); render();
+  document.body.classList.remove('auth-on'); render(); autoTrack();
 }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.me) autoTrack(); });
 
 /* ---------- wiring ---------- */
 function render() {
@@ -523,6 +535,11 @@ document.addEventListener('click', async e => {
   if (d.act && ACT[d.act]) { if (b.tagName === 'A') e.preventDefault(); return run(() => ACT[d.act](b)); }
   if (d.number) { viewSheet(d.number); const t = $('textarea.one', sheet); if (t) { t.scrollIntoView({ block: 'center' }); t.focus(); } return; }
   if (d.skip) return run(async () => { await must(sb.from('ord_packages').update({ track_skip: true }).eq('id', d.skip)); await refresh(); toast("OK, it won't ask again for this one."); });
+  if (d.check) return run(async () => {
+    const p = S.packages.find(x => x.id === d.check); let r; try { r = await trackNow(d.check); } catch { return toast("Couldn't reach SpeedX. Try again in a bit."); }
+    if (r.checked && p.order_id) viewSheet(p.order_id);
+    toast(r.failed ? "Couldn't reach SpeedX. Try again in a bit." : r.changed ? 'Updated' : r.checked ? 'Nothing new yet' : 'Checked a few minutes ago. Nothing new.');
+  });
   if (d.track) return run(async () => {
     const p = S.packages.find(x => x.id === d.track), box = $('#tn-' + d.track), t = box.value.trim(), r = t && P.read(t, stores()), num = t.replace(/[\s-]/g, '').toUpperCase();
     const a = r && r.type === 'package' && r.pkg.tracking ? r.pkg : /^(?=.*\d{5})[A-Z0-9]{8,40}$/.test(num) ? P.pack({ tracking: num, carrier: P.carrierOf(num), status: 'shipped' }) : null;
@@ -530,6 +547,7 @@ document.addEventListener('click', async e => {
     const dup = S.packages.find(x => x.tracking === a.tracking && x.id !== p.id);
     if (dup) { const o = orderOf(dup); return toast(`That number is already on ${o ? o.title || o.store + ' order' : dup.label || 'a package with no order. Open it on Arriving to match it'}.`); }
     await must(sb.from('ord_packages').update(pkgUpdate(p, a)).eq('id', p.id)); await refresh(); viewSheet(p.order_id); toast('Tracking saved');
+    if (a.carrier === 'SpeedX') try { if ((await trackNow(p.id)).checked && sheet.open && $('[data-check="' + p.id + '"]')) viewSheet(p.order_id); } catch { /* it will look again later */ }
   });
   if (d.got || d.ungot) return run(async () => {
     const id = d.got || d.ungot, p = S.packages.find(x => x.id === id);

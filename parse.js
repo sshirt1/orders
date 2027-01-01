@@ -77,7 +77,7 @@
   }
   const trackLink = (carrier, n) => {
     const q = encodeURIComponent(n);
-    return { USPS: 'https://tools.usps.com/go/TrackConfirmAction?tLabels=' + q, UPS: 'https://www.ups.com/track?tracknum=' + q, FedEx: 'https://www.fedex.com/fedextrack/?trknbr=' + q, Amazon: 'https://www.amazon.com/gp/css/order-history' }[carrier] || 'https://t.17track.net/en#nums=' + q;
+    return { SpeedX: 'https://tracking.speedx.io/' + q, USPS: 'https://tools.usps.com/go/TrackConfirmAction?tLabels=' + q, UPS: 'https://www.ups.com/track?tracknum=' + q, FedEx: 'https://www.fedex.com/fedextrack/?trknbr=' + q, Amazon: 'https://www.amazon.com/gp/css/order-history' }[carrier] || 'https://t.17track.net/en#nums=' + q;
   };
 
   /* ---------- stores ---------- */
