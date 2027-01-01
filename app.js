@@ -7,7 +7,7 @@ const day = (s, o) => s ? new Date(s + 'T12:00:00').toLocaleDateString('en-US', 
 const full = s => day(s, { month: 'short', day: 'numeric', year: 'numeric' });
 const sb = window.supabase ? window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey) : null;
 const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], mail: [], inbox: '', tab: 'board', q: '', store: '', status: '', price: '', sort: 'new', min: '', max: '', queue: [], more: 60, stale: false };
-let toastT; const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 3200); };
+let toastT; const toast = m => { const t = $('#toast'); t.textContent = m; if (t.showPopover) { try { t.hidePopover(); } catch { } t.showPopover(); } t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), Math.max(3200, m.length * 65)); }; // a popover opens on top of any sheet
 const friendly = e => !navigator.onLine ? 'You are offline. Try again when you have a connection.' : /duplicate key.*tracking/i.test(e.message) ? 'That tracking number is already saved.' : /duplicate key/i.test(e.message) ? 'That order number is already saved.' : e.message || 'Something went wrong.';
 async function must(q) { const { data, error } = await q; if (error) throw error; return data; }
 
@@ -265,6 +265,16 @@ function openSheet(title, body, foot) {
 }
 function closeSheet() { S.onSave = null; if (sheet.open) sheet.close(); }
 
+// A tracking number belongs to one package. When it is typed on an order and we already know it, take it over instead of refusing:
+// a package waiting for an order is simply joined; one that is named or on another order is moved after asking.
+async function claim(tracking, packId) {
+  const [dup] = (await must(sb.from('ord_packages').select('*').eq('tracking', tracking))).filter(x => x.id !== packId); if (!dup) return { undo: async () => { } };
+  const o = orderOf(dup), name = o ? o.title || o.store + ' order' : dup.label;
+  if (name && !confirm(`That number is already on "${name}". Move it to this order instead?`)) return null;
+  if (o) await must(sb.from('ord_packages').update({ tracking: null, carrier: null, last_event: null, last_event_at: null }).eq('id', dup.id)); else await must(sb.from('ord_packages').delete().eq('id', dup.id));
+  return { was: dup, undo: async () => { if (o) await sb.from('ord_packages').update(pick(dup, P_COLS)).eq('id', dup.id); else await sb.from('ord_packages').insert({ ...pick(dup, P_COLS), household_id: S.me.household_id }); } };
+}
+
 const payRow = p => `<div class="pay"><input name="pm" list="methods" placeholder="Card" aria-label="Paid with" value="${esc(p.method)}"><input name="pa" inputmode="decimal" placeholder="0.00" aria-label="Amount" value="${p.amount != null ? Number(p.amount).toFixed(2) : ''}"><input name="p4" inputmode="numeric" maxlength="4" placeholder="last 4" aria-label="Card last 4 digits" value="${esc(p.last4)}"><button type="button" class="x" data-act="delpay" aria-label="Remove payment">×</button></div>`;
 const packBox = (p, i, n) => `<fieldset class="pk" data-id="${p.id || ''}"><legend>Package${n > 1 ? ' ' + (i + 1) : ''}</legend>
   ${n > 1 || p.label ? `<label>What's in it<input name="label" value="${esc(p.label)}"></label>` : ''}
@@ -307,10 +317,18 @@ function editSheet(o, id, source, why) {
       if (tr && !was.tracking && p.status === 'ordered') p.status = 'shipped';
       return p;
     });
-    if (isNew) { const same = findSame(v); if (same) { await saveMerge(same, { ...v, packages: ps }); toast('Added to the order you already had'); } else { await saveNew({ ...v, packages: ps }, source || 'manual'); toast('Saved'); } await load(); return next(); }
+    const undo = [], same = isNew && findSame(v);
+    for (const [i, p] of ps.entries()) {
+      const was = packs[i] || {}; if (!p.tracking || (!isNew && p.tracking === was.tracking) || (same && packsOf(same).some(x => x.tracking === p.tracking))) continue;
+      const c = await claim(p.tracking, p.id); if (!c) { for (const u of undo) await u(); return; }
+      undo.push(c.undo); if (c.was) { const more = pkgUpdate(p, c.was); if (p.track_date && p.track_date !== was.track_date) { delete more.track_date; delete more.track_deadline; } Object.assign(p, more); }
+    }
+    try {
+    if (isNew) { if (same) { await saveMerge(same, { ...v, packages: ps }); toast('Added to the order you already had'); } else { await saveNew({ ...v, packages: ps }, source || 'manual'); toast('Saved'); } await load(); return next(); }
     await must(sb.from('ord_orders').update(pick(v, O_COLS)).eq('id', id));
     for (const p of ps) { const row = { ...pick(p, P_COLS), order_id: id }; if (p.id) await must(sb.from('ord_packages').update(row).eq('id', p.id)); else await must(sb.from('ord_packages').insert({ ...row, household_id: S.me.household_id })); }
-    toast('Saved'); await load(); render(); viewSheet(id);
+    } catch (e) { for (const u of undo) await u(); throw e; }
+    toast(undo.length && ps.some(p => p.last_event && /^USPS/.test(p.last_event) && !(packs.find(x => x.id === p.id) || {}).last_event) ? 'Saved and linked with the USPS package' : 'Saved'); await load(); render(); viewSheet(id);
   };
 }
 const gapText = g => g.kind === 'charges' ? `The lines on the receipt add up to ${usd(Math.abs(g.off))} ${g.off < 0 ? 'less' : 'more'} than what was paid.` : `The payments add up to ${usd(Math.abs(g.off))} ${g.off < 0 ? 'less' : 'more'} than the total.`;
@@ -551,15 +569,10 @@ document.addEventListener('click', async e => {
     const p = S.packages.find(x => x.id === d.track), box = $('#tn-' + d.track), t = box.value.trim(), r = t && P.read(t, stores()), num = t.replace(/[\s-]/g, '').toUpperCase();
     const a = r && r.type === 'package' && r.pkg.tracking ? r.pkg : /^(?=.*\d{5})[A-Z0-9]{8,40}$/.test(num) ? P.pack({ tracking: num, carrier: P.carrierOf(num), status: 'shipped' }) : null;
     if (!a) { box.focus(); return toast(t ? "That doesn't look like a tracking number." : 'Type or paste the tracking number first.'); }
-    const dup = S.packages.find(x => x.tracking === a.tracking && x.id !== p.id);
-    if (dup && !dup.order_id && !dup.label) { // USPS already told us about this one: join the two
-      await must(sb.from('ord_packages').delete().eq('id', dup.id));
-      try { await must(sb.from('ord_packages').update(pkgUpdate({ ...p, ...pkgUpdate(p, a) }, { ...dup, carrier: dup.carrier || a.carrier })).eq('id', p.id)); if (a.track_date || a.last_event) await must(sb.from('ord_packages').update(pkgUpdate(p, a)).eq('id', p.id)); }
-      catch (e) { await sb.from('ord_packages').insert({ ...pick(dup, P_COLS), household_id: S.me.household_id }); throw e; }
-      await refresh(); viewSheet(p.order_id); return toast('Matched with the package from ' + (dup.carrier || 'the carrier'));
-    }
-    if (dup) { const o = orderOf(dup); return toast(`That number is already on ${o ? o.title || o.store + ' order' : dup.label || 'a package with no order. Open it on Arriving to match it'}.`); }
-    await must(sb.from('ord_packages').update(pkgUpdate(p, a)).eq('id', p.id)); await refresh(); viewSheet(p.order_id); toast('Tracking saved');
+    const c = await claim(a.tracking, p.id); if (!c) return;
+    const ch = pkgUpdate(p, a), more = c.was ? pkgUpdate({ ...p, ...ch }, c.was) : {};
+    try { await must(sb.from('ord_packages').update({ ...more, ...ch, status: more.status || ch.status || p.status }).eq('id', p.id)); } catch (e) { await c.undo(); throw e; }
+    await refresh(); viewSheet(p.order_id); toast(c.was ? `Linked with the package ${c.was.carrier || 'we'} already had` : 'Tracking saved');
     if (a.carrier === 'SpeedX') try { if ((await trackNow(p.id)).checked && sheet.open && $('[data-check="' + p.id + '"]')) viewSheet(p.order_id); } catch { /* it will look again later */ }
   });
   if (d.got || d.ungot) return run(async () => {
