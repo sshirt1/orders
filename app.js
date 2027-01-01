@@ -332,7 +332,8 @@ async function readMailed(u) {
     const { data, error } = await sb.functions.invoke('orders-inbox', { body: { files: u.mail_id } }); if (error || !data.files || !data.files.length) throw new Error('none');
     const got = (await textOf(data.files.map(f => new File([Uint8Array.from(atob(f.data), c => c.charCodeAt(0))], f.name, { type: f.type })), say)).flatMap(t => P.readMany(t, stores()));
     if (!sheet.open) return;
-    if (!got.some(r => r.type !== 'unknown')) { say("I could read the picture, but couldn't tell what the order was. Its text is saved with the report, so you can copy that to Claude."); await must(sb.from('ord_unread').update({ body: P.scrub('Read from a picture:\n' + got.map(r => r.raw).join('\n')).slice(0, 30000) }).eq('id', u.id)); return load(); }
+    u.body = P.scrub('Read from a picture:\n' + got.map(r => r.raw).join('\n')).slice(0, 30000); await must(sb.from('ord_unread').update({ body: u.body }).eq('id', u.id)); // kept with the report until the order is saved
+    if (!got.some(r => r.type !== 'unknown')) { say("I could read the picture, but couldn't tell what the order was. Its text is saved with the report, so you can copy that to Claude."); return load(); }
     S.from = u.id; S.queue = got.filter(r => r.type !== 'unknown'); next();
   } catch { say("The picture couldn't be read. The email may be too old to fetch, so try sending it again."); }
 }

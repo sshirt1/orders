@@ -119,22 +119,30 @@
     const L = linesOf(t.split('\n').map(l => { const c = l.split(/\t+/); return c.length > 1 ? c.filter((x, i) => !i || !BTN.test(' ' + x.trim())).join('\n') : l; }).join('\n')).map(l => /^(?:Return or replace items: )/i.test(l) ? l : l.replace(BTN, '')), num = t.match(/Order\s*(?:#|number)\s*:?\s*((?:\d{3}|D\d{2})-\d{7}-\d{7})\b/i) || t.match(/\b((?:\d{3}|D\d{2})-\d{7}-\d{7})\b/), pd = t.match(/Order\s*(?:placed|date):?\s*([A-Z][a-z]+\.? \d{1,2},? \d{4})/i);
     const r = base('Amazon', num[1], pd ? readDate(pd[1], ref) : null), near = r.purchase_date || ref;
     // Order Summary: a label, then its amount on the same line or the next
-    const from = L.findIndex(l => /^Order\s*Summary\b/i.test(l)); let before = null, grand = null, gift = 0, sub = null, back = null, end = from + 1;
+    const from = L.findIndex(l => /^Order\s*Summary\b|Order\s*Summary$/i.test(l)); let before = null, grand = null, gift = 0, sub = null, back = null, end = from + 1;
     for (let i = from + 1; i < L.length; i++) {
       const same = L[i].match(/^(.+?):?\s*(-?\s*\$\s*-?[\d,]+\.\d\d)$/), next = !same && L[i + 1] && /^-?\s*\$\s*-?[\d,]+\.\d\d$/.test(L[i + 1]);
       if (!same && !next) { if (/^(sold by|delivered|arriving|shipped)/i.test(L[i]) || (grand != null && !/:$/.test(L[i]))) break; continue; }
       if (/^sold by|eligible through/i.test(L[i])) break;
       const k = (same ? same[1] : L[i]).replace(/:\s*$/, '').trim(), v = money(same ? same[2] : L[i + 1]); if (next) i++; end = i + 1;
-      if (/^refund/i.test(k)) back = Math.abs(v);
-      else if (/^(grand|order) total/i.test(k)) grand = v;
-      else if (/gift card/i.test(k)) gift += Math.abs(v);
-      else if (/^total before tax/i.test(k)) before = v;
-      else if (/^(total|payment)/i.test(k)) { if (grand == null) grand = v; }
-      else { const item = /^items?(?:\(s\))? subtotal/i.test(k); if (item) sub = v; if (v) r.charges.push({ label: item ? 'Items' : /^shipping/i.test(k) ? 'Shipping' : /tax/i.test(k) ? 'Sales tax' : k, amount: v }); }
+// Pictures run columns together, so the label is judged by how it ends: "SKOKIE, IL 60076 Total before tax" is still "Total before tax"
+      const is = re => re.test(k.replace(/[^A-Za-z&%() ]+$/, '').trim());
+      if (is(/refund(?: total| amount)?$/i)) back = Math.abs(v);
+      else if (is(/before\s*ta\w?$|before\s*tax/i)) before = v;
+      else if (is(/(?:grand|order)\s*tota\w$/i)) grand = v;
+      else if (is(/gift\s*card(?:\(s\)|s)?(?:\s*(?:amount|balance|applied))?$/i)) gift += Math.abs(v);
+      else if (is(/(?:^|\s)(?:payment\s+)?total$/i) && !is(/sub\s*total$/i)) { if (grand == null) grand = v; }
+      else {
+        const item = is(/items?\s*(?:\(s\))?\s*sub\s*tota\w$|sub\s*total$/i); if (item) sub = v;
+        const clean = k.replace(/^.*\$\s?[\d,.]+ balance applied\s+|^.*\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\s+|^.*\bUnited States\s+|^.*\b(?:ending in|[•*.]{2,})\s*\d{4}\s+/, '').trim();
+        if (v) r.charges.push({ label: item ? 'Items' : is(/free\s+shipping$/i) ? 'Free Shipping' : is(/shipping(?:\s*(?:&|and|8)?\s*handling)?$/i) ? 'Shipping' : is(/tax(?:\s*to be collected)?$/i) ? 'Sales tax' : clean || 'Other', amount: v });
+      }
     }
     // What the order cost: the grand total leaves out whatever a gift card paid
     if (grand != null) r.total = (cents(grand) + cents(gift)) / 100;
-    const pay = L.slice(Math.max(0, L.findIndex(l => /^payment methods?/i.test(l))), end), card = pay.map(l => l.match(/^([A-Z][A-Za-z .]+?)\s*(?:[•*.]{2,}|ending in)\s*(\d{4})\b/) || l.match(/\b(Visa|Mastercard|American Express|Amex|Discover|Prime Visa)\b\D{0,16}(\d{4})$/i)).filter(Boolean);
+    const pay = L.slice(Math.max(0, L.findIndex(l => /^payment methods?/i.test(l))), end), card = pay.map(l => l.match(/\b(Prime Visa|Visa|Mastercard|American Express|Amex|Discover|Amazon Store Card|Amazon Secured Card)\b\D{0,16}(\d{4})\b/i) || l.match(/^([A-Z][A-Za-z .]+?)\s*(?:[•*.]{2,}|ending in)\s*(\d{4})\b/)).filter(Boolean);
+    // A running total read as a charge gives itself away: it equals everything above it, and without it the receipt adds up
+    if (r.total != null) { const C = r.charges, all = C.reduce((a, c) => a + cents(c.amount), 0); let run = 0; if (all !== cents(r.total)) for (let i = 0; i < C.length; i++) { if (i && cents(C[i].amount) === run && all - run === cents(r.total)) { C.splice(i, 1); break; } run += cents(C[i].amount); } }
     if (gift) r.payments.push({ method: 'Gift card', amount: gift });
     if (grand > 0) r.payments.push(Object.assign({ method: card[0] ? card[0][1].trim() : 'Card', amount: grand }, card[0] ? { last4: card[0][2] } : {}));
     if (card.length > 1 && grand > 0) r.todo.push('payment'); // the page doesn't say how two cards were split
