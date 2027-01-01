@@ -417,6 +417,14 @@ function editSheet(o, id, source, why) {
 }
 const gapText = g => g.kind === 'charges' ? `The lines on the receipt add up to ${usd(Math.abs(g.off))} ${g.off < 0 ? 'less' : 'more'} than what was paid.` : `The payments add up to ${usd(Math.abs(g.off))} ${g.off < 0 ? 'less' : 'more'} than the total.`;
 
+// What's in an order, one item to a row. A long store name is shortened; tapping it shows the whole thing.
+function itemList(o) {
+  const L = (o.items || '').split('\n').map(x => x.trim()).filter(Boolean); if (!L.length) return '';
+  return `<h2 class="ih">Items</h2><ul class="its">${L.map(l => {
+    const x = o.source === 'reminders' ? { n: 1, name: l, short: l, price: '' } : P.itemLine(l), name = x.short === x.name ? `<span class="in">${esc(x.name)}</span>` : `<details class="in"><summary>${esc(x.short)}</summary>${esc(x.name)}</details>`;
+    return `<li><span class="iq">${x.n}</span>${name}<span class="ip">${esc(x.price)}</span></li>`;
+  }).join('')}</ul>`;
+}
 function viewSheet(id) {
   const o = S.orders.find(x => x.id === id); if (!o) return;
   const g = gap(o), todo = needs(o).map(k => NEED[k]).filter(Boolean), dl = (k, v) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '';
@@ -427,7 +435,8 @@ function viewSheet(id) {
     ${packsOf(o).map((p, i, a) => `<fieldset><legend>${esc(a.length > 1 ? p.label || 'Package ' + (i + 1) : 'Delivery')}</legend><dl>${dl('Status', p.received_at ? 'Received ' + full(p.received_at) : { ordered: 'Not shipped yet', shipped: 'On the way', out: 'Out for delivery', delivered: 'Delivered' }[p.status])}${dl("Store's estimate", p.est_to ? (p.est_from && p.est_from !== p.est_to ? day(p.est_from) + ' – ' : '') + day(p.est_to) : '')}${dl('Tracking says', p.track_date ? (p.track_deadline ? 'by ' : '') + day(p.track_date) : '')}${dl('Latest', [p.last_event, p.last_event_at].filter(Boolean).join(', '))}${dl('Tracking', p.tracking ? [p.carrier, p.tracking].filter(Boolean).join(' ') : '')}</dl>
       ${p.tracking || p.received_at ? '' : `<label>Tracking number<textarea class="one" rows="1" id="tn-${p.id}" autocapitalize="characters" autocomplete="off" spellcheck="false"></textarea></label><p class="small muted" style="margin:-6px 0 0">You can also paste everything from the tracking page.</p>`}
       <div class="acts">${p.received_at ? `<button class="btn" data-ungot="${p.id}">Not received</button>` : `${p.tracking ? '' : `<button class="btn main" data-track="${p.id}">Save tracking</button>`}<button class="btn ${p.tracking ? 'main' : ''}" data-got="${p.id}">Received</button>`}${p.tracking ? `<a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a>` : ''}${p.tracking && p.carrier === 'SpeedX' && !p.received_at ? `<button class="btn" data-check="${p.id}">Check now</button>` : ''}</div></fieldset>`).join('')}
-    <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', o.total == null ? 'No price recorded' : Number(o.total) === 0 ? 'Free' : usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>`,
+    ${itemList(o)}
+    <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', o.total == null ? 'No price recorded' : Number(o.total) === 0 ? 'Free' : usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>`,
     `<button class="btn bad" data-act="delorder" data-id="${o.id}">Delete</button><button class="btn main" data-act="edit" data-id="${o.id}">Edit</button>`);
 }
 function wrongSheet(o) {

@@ -160,8 +160,9 @@
         packs.push(cur); continue;
       }
       if (!/^sold by:/i.test(L[i])) continue;
-      let name = L[i - 1] || '', n = 1; const prev = L[i - 2] || '', glued = prev.startsWith(name) && prev.slice(name.length).match(/^\s*(\d{1,3})$/);
+      let name = L[i - 1] || '', n = 1, soft = false; const start = x => tidy(x).toLowerCase().split(/\s+/).slice(0, 2).join(' '), prev = L[i - 2] || '', glued = prev.startsWith(name) && prev.slice(name.length).match(/^\s*(\d{1,3})$/);
       if (/^\d{1,3}$/.test(name)) { n = +name; name = prev; } else if (glued) n = +glued[1]; else if (/^\d{1,3}$/.test(prev)) n = +prev;
+      else if (prev !== name && (prev.length > 110 || start(prev) === start(name))) { const q = prev.match(/[^\d\s.,$#-](\d{1,2})$/); if (q) { n = +q[1]; soft = true; } } // the photo's description, worded differently from the title
       else if (prev !== name) { // the name was wrapped over several lines: walk back to where it starts
         const stop = /^(?:sold by|buy it again|view your item|auto-delivered|return or replace|return window|your package|package was|grand total|get product|track package|share gift|view your subscribe|leave seller|write a product|ask product|problem with|supplied by|condition|-?\$)|\$[\d,]+\.\d\d$|^.{0,2}$/i, scrap = /^[^A-Z]{1,5}$/; let all = [name], b = i - 2; while (b >= end && all.length < 9 && !stop.test(L[b]) && !scrap.test(L[b]) && !STATE.test(L[b])) all.unshift(L[b--]);
         all = all.map(tidy).filter(Boolean);
@@ -170,30 +171,42 @@
       }
       let price = null; for (let j = i + 1; j < L.length && j < i + 9; j++) { if (/^sold by:/i.test(L[j]) || STATE.test(L[j])) break; if (/^-?\$/.test(L[j])) { price = money(L[j]); break; } }
       name = tidy(name);
-      const ret = L.slice(i + 1, i + 5).join(' ').match(/Eligible through ([A-Z][a-z]+ \d{1,2},? \d{4})/i), it = { n, name, price, seller: L[i].replace(/^sold by:\s*/i, '').trim(), until: ret && readDate(ret[1], ref) };
+      const ret = L.slice(i + 1, i + 5).join(' ').match(/Eligible through ([A-Z][a-z]+ \d{1,2},? \d{4})/i), it = { n, soft, name, price, seller: L[i].replace(/^sold by:\s*/i, '').trim(), until: ret && readDate(ret[1], ref) };
       items.push(it); if (!cur) packs.push(cur = { names: [], p: pack({}) }); cur.names.push((n > 1 ? n + 'x ' : '') + brief(name)); (cur.its = cur.its || []).push(it);
     }
     // Pictures often lose the little quantity badge. If exactly one set of quantities gives Amazon's subtotal, use it and ask for a check.
     const adds = () => items.reduce((a, x) => a + x.n * cents(x.price), 0); let worked = false;
+    if (sub != null && adds() !== cents(sub)) items.forEach(x => { if (x.soft) x.n = 1; });
     if (sub != null && items.length && items.length < 9 && items.every(x => x.price > 0) && adds() < cents(sub)) {
       const fits = []; const go = (i, left, extra) => { if (fits.length > 1) return; if (!left) { fits.push(extra); return; } if (i >= items.length) return; for (let k = 0, p = cents(items[i].price); k * p <= left && k < 12; k++) go(i + 1, left - k * p, [...extra, k]); };
       go(0, cents(sub) - adds(), []); if (fits.length === 1) { fits[0].forEach((k, i) => { items[i].n += k; }); worked = true; packs.forEach(p => { if (p.its) p.names = p.its.map(x => (x.n > 1 ? x.n + 'x ' : '') + brief(x.name)); }); }
     }
     r.items = items.map(x => (x.n > 1 ? x.n + 'x ' : '') + x.name + (x.price != null ? ` ($${x.price.toFixed(2)}${x.n > 1 ? ' each' : ''})` : '')).join('\n');
-    r.title = items.slice(0, 2).map(x => (x.n > 1 ? x.n + 'x ' : '') + brief(x.name)).join(', ') + (items.length > 2 ? ` +${items.length - 2} more` : '') || 'Amazon order';
+    r.title = few(items.map(x => (x.n > 1 ? x.n + 'x ' : '') + brief(x.name))) || 'Amazon order';
     r.seller = [...new Set(items.map(x => x.seller).filter(Boolean))].join(', ') || null;
     r.return_by = items.map(x => x.until).filter(Boolean).sort()[0] || null;
     const notes = []; if (back) notes.push(`Amazon shows a refund of $${back.toFixed(2)}.`); packs.filter(x => x.off).forEach(x => notes.push(`${x.head}${x.names.length ? ': ' + x.names.join(', ') : ''}.`)); r.notes = notes.join('\n');
     // If the items don't add up to the subtotal, something was misread: say so instead of guessing
     if (!items.length) r.todo.push('items'); else if (sub != null && adds() !== cents(sub)) r.todo.push('check'); else if (worked) r.todo.push('qty');
     if (grand == null) r.todo.push('payment');
-    const live = packs.filter(x => !x.off); r.packages = (live.length ? live : [{ names: [], p: pack({}) }]).map((x, i) => ({ ...x.p, label: live.length > 1 ? x.names.slice(0, 2).join(', ') + (x.names.length > 2 ? ` +${x.names.length - 2} more` : '') : '' }));
+    const live = packs.filter(x => !x.off); r.packages = (live.length ? live : [{ names: [], p: pack({}) }]).map((x, i) => ({ ...x.p, label: live.length > 1 ? few(x.names) : '' }));
     return [r];
   }
   // Edges of a product photo get read as marks like ~\\~ or \\ (| at the start of a line. Drop marks standing alone there, and stray ones anywhere.
   const tidy = s => s.replace(/^(?:[^\p{L}\p{N}\s]{1,4}\s+)+/u, '').replace(/(?:^|\s)[~\\|\u00ab\u00bb_=<>{}^`\u00a2\u00a9\u00ae]{1,4}(?=\s|$)/g, ' ').replace(/^[^\p{L}\p{N}("'#$]+/u, '').replace(/\s+/g, ' ').trim();
-  // Amazon names are whole paragraphs: keep the part before the first comma, dash or "for"/"with"
-  const brief = n => { const s = n.split(/,\s|\s[-\u2013|]\s|\s(?:with|for)\s|\s\(/)[0].trim(); return s.length > 48 ? s.slice(0, 46).replace(/\s+\S*$/, '') + '\u2026' : s; };
+  // Store listings are whole paragraphs. The short name is the part before the first comma, dash, "with" or "for", without the size that trails it.
+  const brief = n => {
+    const g = String(n || '').split(/,\s|\s[-\u2013\u2014|]\s|\u2014|\s(?:with|for)\s|\s\(/).map(x => x.trim()).filter(Boolean); let s = g[0] || ''; if (!/\s/.test(s) && g[1]) s += ' ' + g[1];
+    const m = s.match(/^(.{20,}?)\s+\d+(?:\.\d+)?["\u201d]?\s*-?\s*(?:x\s*\d|(?:fl\.?|oz|ounces?|ct|count|packs?|pcs|pieces?|hours?|hrs?|inch(?:es)?|in|ft|feet|ml|l|lbs?|g|kg|mah|sheets?|rolls?|loads?)\b)/i); if (m) s = m[1];
+    return s.length > 60 ? s.slice(0, 58).replace(/\s+\S*$/, '') + '\u2026' : s;
+  };
+  // Two names if they fit on a line or so, otherwise the first and a count
+  const few = l => { const two = l.slice(0, 2).join(', '), k = two.length <= 70 ? 2 : 1; return l.slice(0, k).join(', ') + (l.length > k ? ` +${l.length - k} more` : ''); };
+  // One line of "what's in it": how many, the full name, the short name and the price
+  function itemLine(l) {
+    const m = l.match(/^(?:(\d{1,3})x\s+)?(.+?)(?:\s+\((-?\$[\d,.]+)( each)?\))?$/), name = m[2];
+    return { n: +(m[1] || 1), name, short: m[3] || name.length > 90 ? brief(name) : name, price: m[3] ? m[3] + (m[4] || '') : '' };
+  }
 
   // Line up the packages in new information with the ones already saved: same tracking number, then same day, then in order
   function mergePacks(mine, adds) {
@@ -591,5 +604,5 @@
       .replace(/\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b/g, '[phone removed]');
   }
 
-  root.OrderParse = { read, readMany, readReminders, reminder, sortEntry, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents, sentOn, senderOf, itemMatch, mergePacks };
+  root.OrderParse = { read, readMany, readReminders, reminder, sortEntry, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents, sentOn, senderOf, itemMatch, mergePacks, itemLine };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
