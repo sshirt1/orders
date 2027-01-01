@@ -163,3 +163,9 @@ alter table public.ord_mail enable row level security;
 revoke all on public.ord_mail from anon, authenticated;
 grant select on public.ord_mail to authenticated;
 create policy "household mail" on public.ord_mail for select to authenticated using (household_id = (select ord_private.my_household()));
+
+-- what the orders-inbox function may do; it runs as service_role
+grant select on public.ord_members, public.ord_households to service_role;
+grant select, insert, update, delete on public.ord_orders, public.ord_mail to service_role;
+grant select, insert, update on public.ord_packages to service_role;
+grant select, insert on public.ord_unread to service_role;
