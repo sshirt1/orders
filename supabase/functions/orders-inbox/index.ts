@@ -32,6 +32,7 @@ const ENT: Record<string, string> = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quo
 function fromHtml(h: string) {
   return h.replace(/<(style|script|head|title)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<!--[\s\S]*?-->/g, ' ').replace(/\s+/g, ' ')
     .replace(/<img\b[^>]*\balt\s*=\s*"([^"]*(?:visa|mastercard|amex|american express|discover|paypal|gift card)[^"]*)"[^>]*>/gi, ' $1 ')
+    .replace(/<[a-z]+\b[^>]*\b(?:alt|aria-label|title)\s*=\s*(?:"\s*(quantity\s+\d+\s+items?\s[^"]*)"|'\s*(quantity\s+\d+\s+items?\s[^']*)')[^>]*>/gi, (_, a, b) => `\n${a || b}\n`) // Walmart names items only in picture descriptions
     .replace(/<\/t[dh]>\s*<t[dh]\b[^>]*>/gi, '\t').replace(/<br\b[^>]*>|<\/?(?:p|div|tr|table|li|ul|ol|h\d|blockquote|section|center|hr)\b[^>]*>/gi, '\n').replace(/<[^>]+>/g, '')
     .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n)).replace(/&#x([\da-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16))).replace(/&([a-z]+);/gi, (m, n) => ENT[n.toLowerCase()] ?? m)
     .replace(/[ \u00a0]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim();

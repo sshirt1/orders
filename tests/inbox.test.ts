@@ -43,6 +43,10 @@ for (const [app, h] of Object.entries(heads)) for (const kind of ['text', 'html'
   eq(await send(who, kind === 'text' ? { text: body(h) } : { html: html(body(h)) }), '200 saved', `${app} ${kind}`);
   const o = T.ord_orders[0]; eq([T.ord_orders.length, o.store, o.order_number, o.purchase_date, o.total, o.items, o.buyer, T.ord_packages[0].est_to], [1, 'Walmart', '2000111-12345678', '2026-12-29', 40, '2x Desk Lamp', app === 'Outlook' ? 'Alex' : 'Sam', '2027-01-04'], `${app} ${kind}`);
 }
+// item named only in the picture description, filled in when the email is sent again
+reset(); await send('sam@yahoo.test', { html: html(body(heads.Yahoo)).replace(/<div><span> quantity 2 item Desk Lamp<\/span><\/div>/, '') }); eq(T.ord_orders[0].todo, ['items']);
+await send('sam@yahoo.test', { html: html(body(heads.Yahoo)).replace(/<span> quantity 2 item Desk Lamp<\/span>/, '<img width="80" alt="quantity 2 item Desk Lamp, 15&quot; &amp; Shade" src="x">') }); eq([T.ord_orders.length, T.ord_orders[0].title, T.ord_orders[0].todo], [1, '2x Desk Lamp, 15" & Shade', []], 'alt');
+reset(); await send('sam@gmail.test', { text: body(heads.Gmail) });
 // the same email twice, then a shipping notice
 eq(await send('sam@gmail.test', { text: body(heads.Gmail) }), '200 updated'); eq([T.ord_orders.length, T.ord_packages.length], [1, 1]);
 const id = T.ord_mail[0].id; eq(await hook(id), '200 already handled'); eq(T.ord_orders.length, 1);
