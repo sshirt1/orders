@@ -6,7 +6,7 @@ const usd = n => n == null || n === '' ? '' : (n < 0 ? '-' : '') + '$' + Math.ab
 const day = (s, o) => s ? new Date(s + 'T12:00:00').toLocaleDateString('en-US', o || { weekday: 'short', month: 'short', day: 'numeric' }) : '';
 const full = s => day(s, { month: 'short', day: 'numeric', year: 'numeric' });
 const sb = window.supabase ? window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey) : null;
-const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], tab: 'board', q: '', store: '', status: '', queue: [], more: 60, stale: false };
+const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], tab: 'board', q: '', store: '', status: '', price: '', min: '', max: '', queue: [], more: 60, stale: false };
 let toastT; const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 3200); };
 const friendly = e => !navigator.onLine ? 'You are offline. Try again when you have a connection.' : /duplicate key.*tracking/i.test(e.message) ? 'That tracking number is already saved.' : /duplicate key/i.test(e.message) ? 'That order number is already saved.' : e.message || 'Something went wrong.';
 async function must(q) { const { data, error } = await q; if (error) throw error; return data; }
@@ -127,6 +127,16 @@ function orderState(o) {
 }
 const STATE = { open: ['', 'Open'], received: ['good', 'Received'], issue: ['bad', 'Problem'], refund: ['bad', 'Awaiting refund'], canceled: ['warn', 'Refunded or canceled'] };
 const flagged = o => needs(o).length || gap(o);
+// Price filter. Each range runs up to, but not including, the next one.
+const BANDS = [['0.01-25', 'Under $25'], ['25-50', '$25 to $49.99'], ['50-100', '$50 to $99.99'], ['100-250', '$100 to $249.99'], ['250-', '$250 and up']];
+const amount = s => { const n = parseFloat(String(s).replace(/[$,]/g, '')); return isFinite(n) ? n : null; };
+function priceHit(o) {
+  const k = S.price, t = o.total == null ? null : Number(o.total); if (!k) return true;
+  if (k === 'none') return t == null; if (k === 'free') return t === 0; if (t == null) return k === 'custom' && amount(S.min) == null && amount(S.max) == null;
+  if (k === 'custom') { let a = amount(S.min), b = amount(S.max); if (a != null && b != null && a > b) [a, b] = [b, a]; return (a == null || t >= a) && (b == null || t <= b); }
+  const [a, b] = k.split('-'); return t >= Number(a) && (!b || t < Number(b));
+}
+const priceTag = o => o.total == null ? '<span class="amt none">No price</span>' : `<span class="amt">${Number(o.total) === 0 ? 'Free' : usd(o.total)}</span>`;
 // Store box: type part of a name to narrow the list, or pick one
 const storeHit = (o, q) => !q || o.store === q || (!S.orders.some(x => x.store === q) && P.storeKey(o.store).includes(P.storeKey(q)));
 function storeList() {
@@ -140,7 +150,7 @@ const pickStore = s => { S.store = s; S.more = 60; $('#fs').value = s; $('#fs').
 function found() {
   const words = S.q.toLowerCase().replace(/[\u2018\u2019]/g, "'").split(/\s+/).filter(Boolean);
   return S.orders.filter(o => {
-    if (!storeHit(o, S.store)) return false;
+    if (!storeHit(o, S.store) || !priceHit(o)) return false;
     if (S.status === 'details') { if (!flagged(o)) return false; }
     else if (S.status && orderState(o) !== S.status) return false;
     if (!words.length) return true;
@@ -150,17 +160,20 @@ function found() {
 }
 function results() {
   const f = found(), sum = f.reduce((a, o) => a + P.cents(o.flag === 'canceled' ? 0 : o.total), 0) / 100;
-  return `<p class="muted small">${f.length} order${f.length === 1 ? '' : 's'} · ${usd(sum)}</p>` + (f.length ? `<div class="list">${f.slice(0, S.more).map(o => {
+  const np = f.filter(o => o.total == null).length;
+  return `<p class="muted small">${f.length} order${f.length === 1 ? '' : 's'} · ${usd(sum)}${np && S.price !== 'none' ? ` · ${np} without a price` : ''}</p>` + (f.length ? `<div class="list">${f.slice(0, S.more).map(o => {
     const st = STATE[orderState(o)];
     return `<div class="row"><button class="open" data-open="${o.id}"><div class="t">${esc(o.title || o.store + ' order')}</div><div class="m">${esc([o.store, full(o.purchase_date), o.buyer].filter(Boolean).join(' · '))}</div>
-      <div class="tags"><span class="tag ${st[0]}">${st[1]}</span>${needs(o).length ? '<span class="tag warn">Needs details</span>' : ''}${gap(o) ? `<span class="tag warn">Off by ${usd(Math.abs(gap(o).off))}</span>` : ''}</div></button><span class="amt">${usd(o.total)}</span></div>`;
+      <div class="tags"><span class="tag ${st[0]}">${st[1]}</span>${needs(o).length ? '<span class="tag warn">Needs details</span>' : ''}${gap(o) ? `<span class="tag warn">Off by ${usd(Math.abs(gap(o).off))}</span>` : ''}</div></button>${priceTag(o)}</div>`;
   }).join('')}</div>${f.length > S.more ? '<div class="acts"><button class="btn" data-act="more">Show more</button></div>' : ''}` : '<p class="empty">No orders match.</p>');
 }
 function vAll() {
   const n = {}; S.orders.forEach(o => { const k = orderState(o); n[k] = (n[k] || 0) + 1; }); const d = S.orders.filter(flagged).length;
   return `<div class="filters"><input type="search" id="q" placeholder="Search items, numbers, notes" aria-label="Search orders" value="${esc(S.q)}">
     <div class="combo"><input type="search" id="fs" placeholder="All stores" aria-label="Store" role="combobox" aria-expanded="false" aria-controls="fsl" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(S.store)}"><div id="fsl" role="listbox" aria-label="Stores" hidden></div></div>
-    <select id="ft" aria-label="Status"><option value="">Any status</option>${Object.entries(STATE).map(([k, v]) => `<option value="${k}" ${k === S.status ? 'selected' : ''}>${v[1]} (${n[k] || 0})</option>`).join('')}${d || S.status === 'details' ? `<option value="details" ${S.status === 'details' ? 'selected' : ''}>Needs details (${d})</option>` : ''}</select></div><div id="res">${results()}</div>`;
+    <select id="ft" aria-label="Status"><option value="">Any status</option>${Object.entries(STATE).map(([k, v]) => `<option value="${k}" ${k === S.status ? 'selected' : ''}>${v[1]} (${n[k] || 0})</option>`).join('')}${d || S.status === 'details' ? `<option value="details" ${S.status === 'details' ? 'selected' : ''}>Needs details (${d})</option>` : ''}</select>
+    <select id="fp" aria-label="Price"><option value="">Any price</option>${[...BANDS, ['custom', 'Choose a range…'], ['free', `Free (${S.orders.filter(o => o.total != null && Number(o.total) === 0).length})`], ['none', `No price (${S.orders.filter(o => o.total == null).length})`]].map(([k, v]) => `<option value="${k}" ${k === S.price ? 'selected' : ''}>${v}</option>`).join('')}</select>
+    <div id="range" class="range" ${S.price === 'custom' ? '' : 'hidden'}><input id="pmin" inputmode="decimal" placeholder="From $" aria-label="Lowest price" value="${esc(S.min)}"><span>to</span><input id="pmax" inputmode="decimal" placeholder="To $" aria-label="Highest price" value="${esc(S.max)}"></div></div><div id="res">${results()}</div>`;
 }
 
 /* ---------- add ---------- */
@@ -264,7 +277,7 @@ function viewSheet(id) {
   const g = gap(o), todo = needs(o).map(k => NEED[k]).filter(Boolean), dl = (k, v) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '';
   openSheet(o.title || o.store + ' order', `${todo.length ? `<div class="note">Still needs ${esc(todo.join(' and '))}. Tap Edit to add it.</div>` : ''}
     ${g ? `<div class="note">${esc(gapText(g))}<label>What explains it?<input id="gapnote" placeholder="Discount the email left out"></label><div class="acts" style="margin-bottom:0"><button class="btn" data-act="cleargap" data-id="${o.id}">Clear warning</button></div></div>` : ''}
-    <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${o.flag ? dl('Status', STATE[o.flag][1]) : ''}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>
+    <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', o.total == null ? 'No price recorded' : Number(o.total) === 0 ? 'Free' : usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${o.flag ? dl('Status', STATE[o.flag][1]) : ''}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>
     ${packsOf(o).map((p, i, a) => `<fieldset><legend>${esc(a.length > 1 ? p.label || 'Package ' + (i + 1) : 'Delivery')}</legend><dl>${dl('Status', p.received_at ? 'Received ' + full(p.received_at) : { ordered: 'Not shipped yet', shipped: 'On the way', out: 'Out for delivery', delivered: 'Delivered' }[p.status])}${dl("Store's estimate", p.est_to ? (p.est_from && p.est_from !== p.est_to ? day(p.est_from) + ' – ' : '') + day(p.est_to) : '')}${dl('Tracking says', p.track_date ? (p.track_deadline ? 'by ' : '') + day(p.track_date) : '')}${dl('Latest', [p.last_event, p.last_event_at].filter(Boolean).join(', '))}${dl('Tracking', p.tracking ? [p.carrier, p.tracking].filter(Boolean).join(' ') : '')}</dl>
       <div class="acts">${p.received_at ? `<button class="btn" data-ungot="${p.id}">Not received</button>` : `<button class="btn main" data-got="${p.id}">Received</button>`}${p.tracking ? `<a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a>` : ''}</div></fieldset>`).join('')}`,
     `<button class="btn bad" data-act="delorder" data-id="${o.id}">Delete</button><button class="btn main" data-act="edit" data-id="${o.id}">Edit</button>`);
@@ -468,9 +481,11 @@ document.addEventListener('click', async e => {
   if (d.remove) return run(async () => { if (!confirm('Remove this person? They will no longer see the list.')) return; await must(sb.from('ord_members').delete().eq('user_id', d.remove)); await refresh(); });
 });
 document.addEventListener('input', e => { if (e.target.id === 'fs') { S.store = e.target.value.trim(); S.more = 60; storeOpen(true); $('#res').innerHTML = results(); }
+  if (e.target.id === 'pmin' || e.target.id === 'pmax') { S[e.target.id === 'pmin' ? 'min' : 'max'] = e.target.value; S.more = 60; $('#res').innerHTML = results(); }
   if (e.target.id === 'q') { S.q = e.target.value; S.more = 60; $('#res').innerHTML = results(); } });
 document.addEventListener('change', async e => {
   const t = e.target;
+  if (t.id === 'fp') { S.price = t.value; S.more = 60; $('#range').hidden = t.value !== 'custom'; $('#res').innerHTML = results(); if (t.value === 'custom') $('#pmin').focus(); }
   if (t.id === 'ft') { S.status = t.value; $('#res').innerHTML = results(); }
   if (t.id === 'shot' && t.files.length) { await readShots([...t.files]); t.value = ''; }
   if (t.id === 'remfile' && t.files[0]) { $('#rem').value = await t.files[0].text(); remCheck(); }
