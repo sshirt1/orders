@@ -176,3 +176,6 @@ textarea.one{min-height:48px;height:48px;resize:none}
 .iq{font:700 16px/24px var(--cond);text-align:center;background:var(--soft);color:var(--brand);border-radius:6px;min-width:28px}
 .in{min-width:0;overflow-wrap:anywhere;line-height:24px;font-weight:600}.ip{color:var(--muted);line-height:24px;white-space:nowrap}
 details.in{font-weight:400;font-size:15px;color:var(--muted);line-height:1.4}details.in summary{font-size:16px;line-height:24px;color:var(--ink);list-style:none;margin:0!important;text-decoration:underline dotted var(--muted);text-underline-offset:4px}details.in summary::-webkit-details-marker{display:none}
+/* store icons sit over the letter once they have loaded */
+.tile{position:relative;overflow:hidden}.tile img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:0}
+.tile.pic{background:#fff;color:transparent;box-shadow:inset 0 0 0 1px var(--line)}.tile.pic img{opacity:1;padding:3px}
