@@ -306,7 +306,8 @@ function viewSheet(id) {
     ${g ? `<div class="note">${esc(gapText(g))}<label>What explains it?<input id="gapnote" placeholder="Discount the email left out"></label><div class="acts" style="margin-bottom:0"><button class="btn" data-act="cleargap" data-id="${o.id}">Clear warning</button></div></div>` : ''}
     <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', o.total == null ? 'No price recorded' : Number(o.total) === 0 ? 'Free' : usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>
     ${packsOf(o).map((p, i, a) => `<fieldset><legend>${esc(a.length > 1 ? p.label || 'Package ' + (i + 1) : 'Delivery')}</legend><dl>${dl('Status', p.received_at ? 'Received ' + full(p.received_at) : { ordered: 'Not shipped yet', shipped: 'On the way', out: 'Out for delivery', delivered: 'Delivered' }[p.status])}${dl("Store's estimate", p.est_to ? (p.est_from && p.est_from !== p.est_to ? day(p.est_from) + ' – ' : '') + day(p.est_to) : '')}${dl('Tracking says', p.track_date ? (p.track_deadline ? 'by ' : '') + day(p.track_date) : '')}${dl('Latest', [p.last_event, p.last_event_at].filter(Boolean).join(', '))}${dl('Tracking', p.tracking ? [p.carrier, p.tracking].filter(Boolean).join(' ') : '')}</dl>
-      <div class="acts">${p.received_at ? `<button class="btn" data-ungot="${p.id}">Not received</button>` : `<button class="btn main" data-got="${p.id}">Received</button>`}${p.tracking ? `<a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a>` : ''}</div></fieldset>`).join('')}`,
+      ${p.tracking || p.received_at ? '' : `<label>Tracking number<textarea class="one" rows="1" id="tn-${p.id}" autocapitalize="characters" autocomplete="off" spellcheck="false"></textarea></label><p class="small muted" style="margin:-6px 0 0">You can also paste everything from the tracking page.</p>`}
+      <div class="acts">${p.received_at ? `<button class="btn" data-ungot="${p.id}">Not received</button>` : `${p.tracking ? '' : `<button class="btn main" data-track="${p.id}">Save tracking</button>`}<button class="btn ${p.tracking ? 'main' : ''}" data-got="${p.id}">Received</button>`}${p.tracking ? `<a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a>` : ''}</div></fieldset>`).join('')}`,
     `<button class="btn bad" data-act="delorder" data-id="${o.id}">Delete</button><button class="btn main" data-act="edit" data-id="${o.id}">Edit</button>`);
 }
 function wrongSheet(o) {
@@ -516,6 +517,14 @@ document.addEventListener('click', async e => {
   if (d.pack) return looseSheet(S.packages.find(p => p.id === d.pack));
   const run = async fn => { b.disabled = true; try { await fn(); } catch (err) { toast(friendly(err)); } finally { b.disabled = false; } };
   if (d.act && ACT[d.act]) { if (b.tagName === 'A') e.preventDefault(); return run(() => ACT[d.act](b)); }
+  if (d.track) return run(async () => {
+    const p = S.packages.find(x => x.id === d.track), box = $('#tn-' + d.track), t = box.value.trim(), r = t && P.read(t, stores()), num = t.replace(/[\s-]/g, '').toUpperCase();
+    const a = r && r.type === 'package' && r.pkg.tracking ? r.pkg : /^(?=.*\d{5})[A-Z0-9]{8,40}$/.test(num) ? P.pack({ tracking: num, carrier: P.carrierOf(num), status: 'shipped' }) : null;
+    if (!a) { box.focus(); return toast(t ? "That doesn't look like a tracking number." : 'Type or paste the tracking number first.'); }
+    const dup = S.packages.find(x => x.tracking === a.tracking && x.id !== p.id);
+    if (dup) { const o = orderOf(dup); return toast(`That number is already on ${o ? o.title || o.store + ' order' : dup.label || 'a package with no order. Open it on Arriving to match it'}.`); }
+    await must(sb.from('ord_packages').update(pkgUpdate(p, a)).eq('id', p.id)); await refresh(); viewSheet(p.order_id); toast('Tracking saved');
+  });
   if (d.got || d.ungot) return run(async () => {
     const id = d.got || d.ungot, p = S.packages.find(x => x.id === id);
     await must(sb.from('ord_packages').update({ received_at: d.got ? P.today() : null }).eq('id', id)); if (d.ungot && p.order_id) await must(sb.from('ord_orders').update({ completed_at: null }).eq('id', p.order_id)); await refresh();
