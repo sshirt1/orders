@@ -10,9 +10,9 @@ Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   const auth = req.headers.get('authorization') || '', apikey = req.headers.get('apikey') || '';
   if (req.method !== 'POST' || !auth || !apikey) return say({ error: 'Sign in first' }, 401);
-  const only = (await req.json().catch(() => ({})))?.id, rest = (path: string, method = 'GET', body?: unknown) => fetch(`${Deno.env.get('SUPABASE_URL')}/rest/v1/${path}`, { method, headers: { authorization: auth, apikey, 'content-type': 'application/json', prefer: 'return=minimal' }, body: body ? JSON.stringify(body) : undefined });
-  const wait = typeof only === 'string' ? 5 : 180, before = new Date(Date.now() - wait * 60000).toISOString();
-  const r = await rest(`ord_packages?carrier=eq.SpeedX&received_at=is.null&status=neq.delivered&tracking=not.is.null&or=(checked_at.is.null,checked_at.lt.${before})${wait === 5 ? '&id=eq.' + encodeURIComponent(only) : ''}&select=id,tracking,status,last_event,last_event_at&order=checked_at.asc.nullsfirst&limit=25`);
+  const ask = (await req.json().catch(() => ({}))) || {}, only = typeof ask.id === 'string' ? ask.id : '', rest = (path: string, method = 'GET', body?: unknown) => fetch(`${Deno.env.get('SUPABASE_URL')}/rest/v1/${path}`, { method, headers: { authorization: auth, apikey, 'content-type': 'application/json', prefer: 'return=minimal' }, body: body ? JSON.stringify(body) : undefined });
+  const wait = only || ask.all === true ? 5 : 180, before = new Date(Date.now() - wait * 60000).toISOString();
+  const r = await rest(`ord_packages?carrier=eq.SpeedX&received_at=is.null&status=neq.delivered&tracking=not.is.null&or=(checked_at.is.null,checked_at.lt.${before})${only ? '&id=eq.' + encodeURIComponent(only) : ''}&select=id,tracking,status,last_event,last_event_at&order=checked_at.asc.nullsfirst&limit=25`);
   if (!r.ok) return say({ error: 'Sign in first' }, r.status === 400 ? 400 : 401);
   let checked = 0, changed = 0, failed = 0;
   for (const p of await r.json()) {

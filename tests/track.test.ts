@@ -16,4 +16,5 @@ eq((await call({}))[0], 401); eq((await call({ authorization: 'Bearer other', ap
 rows = [row('1', 'SPXAAA11111111'), row('2', 'SPXBBB11111111'), row('3', 'SPXCCC11111111'), row('4', 'http://evil')];
 eq(await call(), [200, { checked: 2, changed: 1, failed: 1 }]); eq(Object.keys(saved), ['1', '2']); eq([saved[1].status, saved[1].last_event, Object.keys(saved[2])], ['out', 'Out for delivery (Springfield, IL)', ['checked_at']]);
 await call(undefined, { id: 'abc&x=1' }); eq(/id=eq\.abc%26x%3D1&/.test(seen.at(-1)!), true);
+await call(undefined, { all: true }); const age = (u: string) => Math.round((Date.now() - Date.parse(decodeURIComponent(u).match(/checked_at\.lt\.([^)]+)/)![1])) / 60000); eq([age(seen.at(-1)!), /id=eq/.test(seen.at(-1)!)], [5, false]); await call(); eq(age(seen.at(-1)!), 180);
 console.log('All updater checks passed');

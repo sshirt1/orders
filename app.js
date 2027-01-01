@@ -87,6 +87,13 @@ async function reread(id) {
   const { data, error } = await sb.functions.invoke('orders-inbox', { body: { reread: id } }); if (error) return toast("Couldn't read it again. Try in a minute.");
   await refresh(); toast({ unread: "Still can't read this one.", held: 'Still held. Add the sender under More, People.', unmatched: 'Still no order that fits for sure.' }[data.result] || 'Done');
 }
+// One button for everything: new emails already filed, edits from the other phone, and every open SpeedX package
+async function checkAll() {
+  S.busy = true; render();
+  let r = null, bad = false; try { const x = await sb.functions.invoke('orders-track', { body: { all: true } }); bad = !!x.error; r = x.data; } catch { bad = true; }
+  S.busy = false; try { await refresh(); } catch (e) { render(); return toast(friendly(e)); }
+  toast(bad || (r && r.failed && !r.checked) ? "Your list is up to date, but SpeedX couldn't be reached." : r && r.changed ? `${r.changed} package${r.changed === 1 ? ' has' : 's have'} news` : 'Everything is up to date');
+}
 async function trackNow(id) {
   const { data, error } = await sb.functions.invoke('orders-track', { body: { id } }); if (error) throw error;
   if (data.checked) await refresh(); return data;
@@ -155,7 +162,7 @@ function shelf(g) {
   const all = cols.reduce((a, c) => a + c.n, 0) + later.n; if (!all) return '';
   const box = (c, label, full) => `<button class="col ${c.k === 10 ? 'now' : ''}" ${c.n ? `data-jump="${esc(c.key)}"` : 'disabled'} aria-label="${esc(full)}: ${c.n} package${c.n === 1 ? '' : 's'}"><span class="stack">${c.n > 6 ? `<b>${c.n}</b>` : ''}${[...Array(Math.min(c.n, 6))].map((_, i) => `<i class="${i < c.hot ? 'hot' : ''}"></i>`).join('')}</span><span class="cd">${label}</span></button>`;
   const near = cols.find(c => c.n), says = near ? `${near.n} ${near.k === 10 ? 'due today' : near.k === 11 ? 'due tomorrow' : 'due ' + day(near.d, { weekday: 'long' })}` : `Next one ${day(due(g.find(x => x.k === 20).list[0]))}`;
-  return `<section class="shelf" aria-label="Packages by day"><h1>${says}${all > (near ? near.n : 0) ? `<span>${near ? `${all - near.n} more after that` : `${all} on the way`}</span>` : ''}</h1><div class="cols">${cols.map(c => box(c, `${day(c.d, { weekday: 'short' })}<b>${+c.d.slice(8)}</b>`, day(c.d, { weekday: 'long', month: 'long', day: 'numeric' }))).join('')}${box(later, 'Later<b>+</b>', 'More than a week away')}</div></section>`;
+  return `<section class="shelf" aria-label="Packages by day"><h1>${says}${all > (near ? near.n : 0) ? `<span>${near ? `${all - near.n} more after that` : `${all} on the way`}</span>` : ''}</h1><div class="cols">${cols.map(c => box(c, `${day(c.d, { weekday: 'short' })}<b>${+c.d.slice(8)}</b>`, day(c.d, { weekday: 'long', month: 'long', day: 'numeric' }))).join('')}${box(later, 'Later<b>+</b>', 'More than a week away')}</div><div class="fresh"><span>${S.at ? 'Updated ' + new Date(S.at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) : 'Offline copy'}</span><button data-act="checkall" ${S.busy ? 'disabled' : ''}>${S.busy ? 'Checking…' : 'Check all now'}</button></div></section>`;
 }
 function vBoard() {
   const g = boardGroups(), shut = [20, 21, 22];
@@ -558,6 +565,7 @@ function render() {
 }
 async function copy(t) { try { await navigator.clipboard.writeText(t); toast('Copied'); } catch { openSheet('Copy this', `<textarea class="big" readonly>${esc(t)}</textarea>`); $('textarea', sheet).select(); } }
 const ACT = {
+  checkall: () => checkAll(),
   past: () => { S.status = ''; $('#ft').value = ''; $('#res').innerHTML = results(); },
   nomore: async b => { const o = S.orders.find(x => x.id === b.dataset.id); await setOrder(o.id, { todo: ['ok'] }, "OK, it won't ask again"); },
   close: () => { S.queue = []; closeSheet(); render(); }, back: b => { closeSheet(); }, skip: () => next(),
@@ -648,6 +656,8 @@ document.addEventListener('keydown', e => {
 sheet.addEventListener('cancel', () => { S.queue = []; setTimeout(render); });
 const idle = () => !sheet.open && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) && !($('#paste') && $('#paste').value) && !($('#rem') && $('#rem').value);
 addEventListener('focus', () => { if (S.me && Date.now() - (S.at || 0) > 30000 && idle()) refresh().catch(() => { }); });
+// While the page stays open, keep it current without anyone touching it
+setInterval(() => { if (S.me && !document.hidden && !S.busy && idle() && S.tab === 'board') refresh().then(autoTrack).catch(() => { }); }, 5 * 60000);
 addEventListener('online', () => { if (S.me && idle()) refresh().catch(() => { }); });
 // Pick up new versions by itself: reload when nothing is being typed, otherwise offer a button
 if ('serviceWorker' in navigator && isSecureContext) {
