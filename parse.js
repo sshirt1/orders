@@ -10,7 +10,7 @@
   const toUTC = s => Date.parse(s + 'T00:00:00Z');
   const addDays = (s, n) => new Date(toUTC(s) + n * 864e5).toISOString().slice(0, 10);
   const daysBetween = (a, b) => Math.round((toUTC(b) - toUTC(a)) / 864e5);
-  const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+  const today = () => { if (root.ORD_TZ) return new Intl.DateTimeFormat('en-CA', { timeZone: root.ORD_TZ }).format(new Date()); const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
   const money = s => { const m = String(s).replace(/,/g, '').match(/(-)?\s*\$\s*(-)?(\d+(?:\.\d{1,2})?|\.\d{1,2})/); return m ? (m[1] || m[2] ? -1 : 1) * Number(m[3]) : null; };
   const cents = n => Math.round(Number(n || 0) * 100);
 
@@ -171,7 +171,7 @@
   const short = names => { const s = (names || []).slice(0, 2).map(n => n.length > 60 ? n.slice(0, 58).replace(/\s+\S*$/, '') + '…' : n).join(', '); return s + (names && names.length > 2 ? ' +' + (names.length - 2) + ' more' : ''); };
 
   // Vinted's "Track package" page, pasted or read from a screenshot
-  function trackPage(t) {
+  function trackPage(t, ref) {
     if (!/tracking (code|number|details)/i.test(t)) return null;
     const f = findTracking(t)[0]; if (!f) return null;
     const L = linesOf(t), at = L.findIndex(l => /tracking details/i.test(l)), ev = [];
@@ -179,7 +179,7 @@
       const m = L[i].match(/^(\d{1,2}\/\d{1,2}\/\d{2,4}),?\s+(\d{1,2}:\d{2}\s*[AP]M)/i);
       if (m && i) { let k = i - 1, txt = L[k]; if (/^(postal service|SPX|\d{8,})/i.test(txt) && k) txt = L[--k] + ' ' + txt; ev.push({ text: tidyEvent(txt), at: m[1] + ' ' + m[2].toUpperCase(), day: readDate(m[1]) }); }
     }
-    const by = t.match(/(Deliver(?:y|ed)|Arriv(?:es|ing|al))\s+(by|on)?\s*([^\n]+)/i), d = by && readDate(by[3], ev[0] && ev[0].day);
+    const by = t.match(/(Deliver(?:y|ed)|Arriv(?:es|ing|al))\s+(by|on)?\s*([^\n]+)/i), d = by && readDate(by[3], ev[0] && ev[0].day || ref || undefined);
     const last = ev[0];
     return pack({ carrier: f.carrier, tracking: f.tracking, track_date: d, track_deadline: !!(by && /by/i.test(by[2] || '')), status: statusFrom(last ? last.text : 'in transit'), last_event: last && last.text, last_event_at: last && last.at, created_on: ev.length ? ev[ev.length - 1].day : null });
   }
@@ -195,15 +195,30 @@
     return 'shipped';
   }
 
+  function orderNo(t) {
+    const m = t.match(/\b(\d{3}-\d{7}-\d{7})\b/) || t.match(/#\s*(\d{7}-\d{7,9})\b/) || t.match(/order\s*(?:number|no\.?|id|#)?\s*[:#]\s*#?\s*([A-Z0-9][A-Z0-9-]{4,})/i);
+    return m && /\d{3}/.test(m[1]) ? m[1] : null;
+  }
+  // "Subject: Fwd: Shipped: ..." settles what kind of email it is
+  function subjectOf(t) {
+    for (const m of t.matchAll(/^\s*\*?Subject:\*?\s*(?:(?:fwd?|fw|re):\s*)*(.+)$/gim)) {
+      if (/^out for delivery|\bis out for delivery/i.test(m[1])) return 'out';
+      if (/^delivered\b|(?:was|has been|is) delivered/i.test(m[1])) return 'delivered';
+      if (/^shipped\b|(?:has|have|was|is) (?:been )?shipped|on (?:its|the) way/i.test(m[1])) return 'shipped';
+    }
+    return null;
+  }
+
   // Shipping emails: matched by order number or tracking number.
   function shipping(t, ref, store) {
-    const head = linesOf(t).slice(0, 40).join('\n');
-    if (!/(has|have|was|is) (been )?(shipped|delivered)|on (its|the) way|out for delivery|package (was |has been )?(delivered|shipped)|\bshipped!|\bdelivered!/i.test(head)) return null;
-    const num = t.match(/\b(\d{3}-\d{7}-\d{7})\b/) || t.match(/#\s*(\d{7}-\d{7,9})\b/), tr = findTracking(t)[0];
+    // Lines that are only a step name are the progress bar, which lists every step
+    const head = linesOf(t).filter(l => !/^(ordered|shipped|out for delivery|delivered|pending|completed)$/i.test(l)).slice(0, 40).join('\n'), sub = subjectOf(t);
+    if (!sub && !/(has|have|was|is) (been )?(shipped|delivered)|on (its|the) way|out for delivery|package (was |has been )?(delivered|shipped)|\bshipped!|\bdelivered!/i.test(head)) return null;
+    const num = orderNo(t), tr = findTracking(t)[0];
     if (!num && !tr) return null;
-    const arr = t.match(/(?:arriv(?:es|ing)|expected|estimated|deliver(?:y|s) by|by)\b[^\n]*/i), [a, b] = arr ? readRange(arr[0], ref) : [null, null];
-    const st = /out for delivery/i.test(head) ? 'out' : /(was|has been|is|package) delivered|\bdelivered!/i.test(head) && !/will be delivered/i.test(head) ? 'delivered' : 'shipped';
-    return { type: 'package', store, order_number: num ? num[1] : null, pkg: pack({ carrier: tr && tr.carrier, tracking: tr && tr.tracking, est_from: a, est_to: b, status: st }) };
+    const [a, b] = [...t.matchAll(/(?:arriv(?:es|ing)|expected|estimated|deliver(?:y|s) by|by)\b[^\n]*/gi)].map(m => readRange(m[0], ref)).find(x => x && x[0]) || [null, null];
+    const st = sub || (/out for delivery/i.test(head) ? 'out' : /(was|has been|is|package) delivered|\bdelivered!/i.test(head) && !/will be delivered/i.test(head) ? 'delivered' : 'shipped');
+    return { type: 'package', store, order_number: num, pkg: pack({ carrier: tr && tr.carrier, tracking: tr && tr.tracking, est_from: a, est_to: b, status: st }) };
   }
 
   const STORES = [['Amazon', /amazon\.com/i], ['Walmart', /walmart/i], ['Vinted', /vinted/i], ['Target', /target\.com/i], ['eBay', /ebay\.com/i], ['Etsy', /etsy\.com/i], ['Best Buy', /bestbuy/i], ['Costco', /costco/i], ['Temu', /temu/i], ['Poshmark', /poshmark/i], ['Mercari', /mercari/i]];
@@ -224,11 +239,11 @@
     if (!t) return { type: 'unknown', reason: 'Nothing was pasted.' };
     const solo = t.replace(/\s/g, '').toUpperCase(), sc = t.length < 60 && carrierOf(solo);
     if (sc) return { type: 'package', pkg: pack({ carrier: sc, tracking: solo, status: 'shipped' }) };
-    const page = trackPage(t); if (page) return { type: 'package', pkg: page };
     const ref = sentOn(t), from = senderOf(t), hit = STORES.find(([, re]) => re.test(from)) || STORES.find(([, re]) => re.test(t)), store = hit ? hit[0] : null;
     const day = ref || today();
     const confirms = /thank(?:s| you) for your order|payment has been received|purchase receipt|grand total|order total/i.test(t);
-    const ship = !confirms && shipping(t, day, store); if (ship) return ship;
+    const page = !confirms && trackPage(t, day); if (page) return { type: 'package', store, order_number: orderNo(t), pkg: page };
+    const ship = (!confirms || subjectOf(t)) && shipping(t, day, store); if (ship) return ship;
     const fn = { Amazon: amazon, Walmart: walmart, Vinted: vinted }[store], got = fn && fn(t, day);
     if (got && !ref && store === 'Amazon') got.forEach(o => { o.purchase_date = null; o.todo.push('date'); });
     if (got) return { type: 'orders', orders: got, dated: !!ref || store !== 'Amazon' };
@@ -397,5 +412,5 @@
       .replace(/\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b/g, '[phone removed]');
   }
 
-  root.OrderParse = { read, readMany, readReminders, reminder, sortEntry, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents };
+  root.OrderParse = { read, readMany, readReminders, reminder, sortEntry, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents, sentOn, senderOf };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

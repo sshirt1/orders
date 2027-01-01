@@ -6,7 +6,7 @@ const usd = n => n == null || n === '' ? '' : (n < 0 ? '-' : '') + '$' + Math.ab
 const day = (s, o) => s ? new Date(s + 'T12:00:00').toLocaleDateString('en-US', o || { weekday: 'short', month: 'short', day: 'numeric' }) : '';
 const full = s => day(s, { month: 'short', day: 'numeric', year: 'numeric' });
 const sb = window.supabase ? window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey) : null;
-const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], tab: 'board', q: '', store: '', status: '', price: '', sort: 'new', min: '', max: '', queue: [], more: 60, stale: false };
+const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], mail: [], inbox: '', tab: 'board', q: '', store: '', status: '', price: '', sort: 'new', min: '', max: '', queue: [], more: 60, stale: false };
 let toastT; const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 3200); };
 const friendly = e => !navigator.onLine ? 'You are offline. Try again when you have a connection.' : /duplicate key.*tracking/i.test(e.message) ? 'That tracking number is already saved.' : /duplicate key/i.test(e.message) ? 'That order number is already saved.' : e.message || 'Something went wrong.';
 async function must(q) { const { data, error } = await q; if (error) throw error; return data; }
@@ -23,8 +23,9 @@ async function load() {
     S.members = members; S.me = members.find(m => m.user_id === S.user.id) || null;
     if (!S.me) return;
     [S.orders, S.packages, S.unread] = await Promise.all([pull('ord_orders'), pull('ord_packages'), pull('ord_unread')]);
+    [S.mail, S.inbox] = await Promise.all([must(sb.from('ord_mail').select('*').order('created_at', { ascending: false }).range(0, 14)), must(sb.from('ord_households').select('inbox').range(0, 0)).then(h => h[0] && h[0].inbox || '')]);
     S.stale = false; S.at = Date.now();
-    try { localStorage.setItem(cacheKey(), JSON.stringify({ me: S.me, members, orders: S.orders, packages: S.packages, unread: S.unread })); } catch { }
+    try { localStorage.setItem(cacheKey(), JSON.stringify({ me: S.me, members, orders: S.orders, packages: S.packages, unread: S.unread, mail: S.mail, inbox: S.inbox })); } catch { }
   } catch (e) {
     let c = null; try { c = JSON.parse(localStorage.getItem(cacheKey())); } catch { }
     if (!c) throw e;
@@ -192,13 +193,22 @@ function vAll() {
 }
 
 /* ---------- add ---------- */
+const MAIL = { saved: 'Added', updated: 'Updated', unmatched: 'Package with no order yet', unread: "Couldn't read", held: 'Held, sender not on your list', ignored: 'Nothing new', working: 'Reading' };
+const gmailLink = t => (t.match(/https:\/\/mail(?:-settings)?\.google\.com\/mail\/[^\s<>"')]+/) || [''])[0];
+function vMail() {
+  if (!S.inbox) return '';
+  return `<div class="card"><h2>Forward it</h2><p class="muted small">Forward an order or shipping email to this address from one of your own.</p>
+    <div class="acts" style="align-items:center"><b>${esc(S.inbox)}</b><button class="btn" data-act="copyinbox">Copy</button></div>
+    <p class="muted small" style="margin-bottom:0">Yours: ${esc((S.me.emails || []).join(', ') || 'none yet')}. Change these under More, People.</p>
+    ${S.mail.length ? `<details style="margin-top:8px"><summary>Emails received</summary>${S.mail.map(m => `<p class="small"><b>${MAIL[m.result] || esc(m.result)}</b>${m.detail ? ': ' + esc(m.detail) : ''}<br><span class="muted">${esc(m.subject || 'No subject')}, ${new Date(m.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>${m.order_id ? `<br><button class="btn" data-open="${m.order_id}" style="margin-top:6px">Open order</button>` : ''}</p>`).join('')}</details>` : ''}</div>`;
+}
 function vAdd() {
-  return `<div class="card"><h2>Paste it in</h2><p class="muted small">An order email, a shipping email, a tracking number, or the text of a tracking page. Several emails at once is fine.</p>
+  return `${vMail()}<div class="card"><h2>Paste it in</h2><p class="muted small">An order email, a shipping email, a tracking number, or the text of a tracking page. Several emails at once is fine.</p>
     <label for="paste">Text<textarea class="big" id="paste"></textarea></label>
     <div class="acts"><button class="btn main" data-act="read">Read it</button><label class="btn" style="margin:0">From a screenshot<input type="file" id="shot" accept="image/*" multiple hidden></label><button class="btn" data-act="blank">Type it in</button></div>
     <p class="muted small" id="shotmsg">Screenshots are read on this device and never uploaded.</p></div>
   ${S.unread.length ? `<h2>Couldn't read <small>Copy the report to Claude to get these fixed</small></h2><div class="list">${S.unread.map(u => `<div class="row"><div class="open"><div class="t">${esc(u.reason)}</div><div class="m">${esc(u.body.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 2).join(' ').slice(0, 130))}</div>
-    <div class="acts" style="margin-bottom:0"><button class="btn" data-copy="${u.id}">Copy report</button><button class="btn" data-again="${u.id}">Try again</button><button class="btn bad" data-drop="${u.id}">Remove</button></div></div></div>`).join('')}</div>` : ''}`;
+    <div class="acts" style="margin-bottom:0">${/^Gmail wants/.test(u.reason) && gmailLink(u.body) ? `<a class="btn main" href="${esc(gmailLink(u.body))}" target="_blank" rel="noopener noreferrer">Open the Gmail link</a>` : ''}<button class="btn" data-copy="${u.id}">Copy report</button><button class="btn" data-again="${u.id}">Try again</button><button class="btn bad" data-drop="${u.id}">Remove</button></div></div></div>`).join('')}</div>` : ''}`;
 }
 async function readText(text) {
   if (!text.trim()) return toast('Paste something first.');
@@ -487,6 +497,7 @@ const ACT = {
   done: b => setOrder(b.dataset.id, { completed_at: P.today(), flag: null }, 'Completed'), refunded: b => setOrder(b.dataset.id, { completed_at: P.today(), flag: 'canceled' }, 'Marked refunded'),
   reopen: b => setOrder(b.dataset.id, { completed_at: null, flag: null }, 'Reopened'), wrong: b => wrongSheet(S.orders.find(o => o.id === b.dataset.id)),
   tidy: b => tidyRun(b), remcheck: remCheck, remgo: b => remImport(b),
+  copyinbox: () => copy(S.inbox),
   saveme: async () => { await must(sb.from('ord_members').update({ name: $('#myname').value.trim(), emails: $('#myemails').value.toLowerCase().split(/[,\s]+/).filter(x => x.includes('@')) }).eq('user_id', S.user.id)); await refresh(); toast('Saved'); },
   invite: async () => { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', c = [...crypto.getRandomValues(new Uint32Array(10))].map(n => a[n % a.length]).join(''); await must(sb.from('ord_invites').insert({ code: c, household_id: S.me.household_id })); $('#inv').innerHTML = `<div class="note info">Invite code: <b>${c}</b><br>Works once, for 7 days. They open this site, create an account, then enter it.</div>`; },
   backup: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify({ orders: S.orders, packages: S.packages }, null, 1)], { type: 'application/json' })); a.download = `orders-${P.today()}.json`; a.click(); },

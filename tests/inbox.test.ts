@@ -1,0 +1,77 @@
+// Runs the real inbox function against a stand-in for Resend and the database. Made-up data only.
+// deno run -A tests/inbox.test.ts
+// deno-lint-ignore-file no-explicit-any
+const SECRET = btoa('a-test-signing-secret-0123456789');
+for (const [k, v] of Object.entries({ RESEND_WEBHOOK_SECRET: 'whsec_' + SECRET, RESEND_API_KEY: 're_test', SUPABASE_URL: 'http://db', SUPABASE_SERVICE_ROLE_KEY: 'srv' })) Deno.env.set(k, v);
+const eq = (a: any, b: any, m = '') => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${m}\n got ${JSON.stringify(a)}\nwant ${JSON.stringify(b)}`); };
+let T: any, mails: any = {}, n = 0, failOn = '';
+const reset = () => T = { ord_members: [{ household_id: 'H', role: 'owner', name: 'Sam', emails: ['sam@yahoo.test', 'sam@gmail.test'], joined_at: '1' }, { household_id: 'H', role: 'member', name: 'Alex', emails: ['alex@msn.test'], joined_at: '2' }], ord_orders: [], ord_packages: [], ord_unread: [], ord_mail: [] };
+globalThis.fetch = (async (url: string, o: any = {}) => {
+  const u = new URL(url), J = (x: any, s = 200) => new Response(JSON.stringify(x), { status: s });
+  if (u.host === 'api.resend.com') { const m = mails[u.pathname.split('/').pop()!]; return m ? J(m) : J({}, 404); }
+  const t = u.pathname.split('/').pop()!, m = o.method || 'GET'; if (!T[t]) return J({ message: 'no table ' + t }, 404);
+  if (failOn === `${m} ${t}`) return J({ message: 'down' }, 503);
+  const hit = (r: any) => [...u.searchParams].every(([k, v]) => ['select', 'order', 'limit'].includes(k) || (v.startsWith('eq.') ? String(r[k]) === v.slice(3) : r[k] == null));
+  if (m === 'POST') { const rows = [].concat(JSON.parse(o.body)) as any[]; if (t === 'ord_mail' && T[t].some((r: any) => r.id === rows[0].id)) return J({}, 409); const k = rows.map(r => Object.keys(r).sort().join()); if (new Set(k).size > 1) return J({ message: 'All object keys must match' }, 400); const add = rows.map(r => ({ id: 'x' + ++n, ...r })); T[t].push(...add); return J(add, 201); }
+  const rows = T[t].filter(hit);
+  if (m === 'PATCH') { rows.forEach((r: any) => Object.assign(r, JSON.parse(o.body))); return J(rows); }
+  if (m === 'DELETE') { T[t] = T[t].filter((r: any) => !hit(r)); return J(rows); }
+  return J(rows.map((r: any) => t === 'ord_orders' ? { ...r, ord_packages: T.ord_packages.filter((p: any) => p.order_id === r.id) } : r));
+}) as any;
+let serve: any; (Deno as any).serve = (f: any) => { serve = f; };
+await import('../supabase/functions/orders-inbox/index.ts');
+async function hook(id: string, bad = '') {
+  const body = JSON.stringify({ type: 'email.received', data: { email_id: id } }), ts = String(Math.floor(Date.now() / 1000) - (bad === 'old' ? 999 : 0));
+  const key = await crypto.subtle.importKey('raw', Uint8Array.from(atob(SECRET), c => c.charCodeAt(0)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`m1.${ts}.${body}`)))));
+  const r = await serve(new Request('http://x', { method: 'POST', body: bad === 'edit' ? body + ' ' : body, headers: { 'svix-id': 'm1', 'svix-timestamp': ts, 'svix-signature': 'v1,AAAA v1,' + sig } }));
+  return `${r.status} ${await r.text()}`;
+}
+const send = (from: string, x: any) => { const id = 'mail' + ++n; mails[id] = { from, subject: 'Fwd: order', created_at: '2026-12-31T20:00:00Z', headers: {}, ...x }; return hook(id); };
+
+const body = (head: string) => `${head}\nOrder date: Tue, Dec 29, 2026\nOrder number: #2000111-12345678\nThanks for your order, Sam!\nArrives Mon, Jan 4\n12 Oak Street\n1 item  See item\n quantity 2 item Desk Lamp\nOrder total\nIncludes all fees, taxes and discounts\t$40.00\nPayment method\nVISA card image\nEnding in 1111\n$40.00\nRecently viewed items\nquantity 1 item Not Mine`;
+const heads: Record<string, string> = {
+  iPhone: 'Begin forwarded message:\n\nFrom: "Walmart.com" <help@walmart.com>\nDate: December 29, 2026 at 10:34:01 PM CST\nTo: sam@yahoo.test\nSubject: Thanks for your order',
+  Gmail: '---------- Forwarded message ---------\nFrom: Walmart.com <help@walmart.com>\nDate: Tue, Dec 29, 2026 at 10:34 PM\nSubject: Thanks for your order\nTo: <sam@gmail.test>',
+  Yahoo: '----- Forwarded Message -----\nFrom: "Walmart.com" <help@walmart.com>\nTo: "sam@yahoo.test" <sam@yahoo.test>\nSent: Tuesday, December 29, 2026 at 10:34:01 PM CST\nSubject: Thanks for your order',
+  Outlook: '________________________________\nFrom: Walmart.com <help@walmart.com>\nSent: Tuesday, December 29, 2026 10:34 PM\nTo: alex@msn.test <alex@msn.test>\nSubject: Thanks for your order',
+};
+const html = (t: string) => `<html><head><style>.a{color:red}</style></head><body>${t.split('\n').map(l => `<div>${l.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').split('\t').map(c => `<span>${c}</span>`).join('&nbsp;')}</div>`).join('\n')}</body></html>`;
+eq(await hook('none', 'edit'), '401 bad signature'); eq(await hook('none', 'old'), '401 bad signature');
+for (const [app, h] of Object.entries(heads)) for (const kind of ['text', 'html']) {
+  reset(); const who = app === 'Outlook' ? 'Alex <alex@msn.test>' : 'Sam <sam@yahoo.test>';
+  eq(await send(who, kind === 'text' ? { text: body(h) } : { html: html(body(h)) }), '200 saved', `${app} ${kind}`);
+  const o = T.ord_orders[0]; eq([T.ord_orders.length, o.store, o.order_number, o.purchase_date, o.total, o.items, o.buyer, T.ord_packages[0].est_to], [1, 'Walmart', '2000111-12345678', '2026-12-29', 40, '2x Desk Lamp', app === 'Outlook' ? 'Alex' : 'Sam', '2027-01-04'], `${app} ${kind}`);
+}
+// the same email twice, then a shipping notice
+eq(await send('sam@gmail.test', { text: body(heads.Gmail) }), '200 updated'); eq([T.ord_orders.length, T.ord_packages.length], [1, 1]);
+const id = T.ord_mail[0].id; eq(await hook(id), '200 already handled'); eq(T.ord_orders.length, 1);
+// nothing typed by hand is overwritten
+T.ord_orders[0].title = 'My lamp'; T.ord_orders[0].notes = 'gift'; await send('sam@gmail.test', { text: body(heads.Gmail) }); eq([T.ord_orders[0].title, T.ord_orders[0].notes], ['My lamp', 'gift']);
+const ship = (x: string) => `From: Walmart.com <help@walmart.com>\nDate: Dec 31, 2026\nSubject: Shipped\n\nYour package has shipped\nOrder number: #2000111-12345678\n${x}`;
+eq(await send('sam@gmail.test', { text: ship('Arrives Tue, Jan 5\nFedEx tracking number 123456789012') }), '200 updated');
+eq([T.ord_packages.length, T.ord_packages[0].tracking, T.ord_packages[0].status, T.ord_packages[0].track_date], [1, '123456789012', 'shipped', '2027-01-05']);
+T.ord_packages[0].received_at = '2027-01-05'; T.ord_orders[0].completed_at = '2027-01-05'; eq(await send('sam@gmail.test', { text: body(heads.Gmail) }), '200 updated'); eq(T.ord_packages.length, 1);
+// a shipping notice with no order yet, then its confirmation
+reset(); eq(await send('sam@gmail.test', { text: ship('Arrives Tue, Jan 5\nFedEx tracking number 123456789012') }), '200 saved'); await send('sam@gmail.test', { text: body(heads.Gmail) });
+eq([T.ord_orders.length, T.ord_packages.length, T.ord_orders[0].total, T.ord_orders[0].items, T.ord_orders[0].purchase_date, T.ord_orders[0].title, T.ord_orders[0].todo], [1, 1, 40, '2x Desk Lamp', '2026-12-29', '2x Desk Lamp', []], 'late confirmation');
+// Vinted tracking with no order number, matched to the only open Vinted order
+reset(); await send('sam@yahoo.test', { text: 'On Dec 30, 2026, at 1:32 AM, Team Vinted <no-reply@vinted.com> wrote:\nYour Vinted purchase receipt:\nSeller\tsomeone1\nOrder\t\nBlue shirt\nPaid\t$17.01\nPayment method\tVinted Wallet ($4.00), Apple Pay ($13.01)\nPayment date\t12/30/2026 12:31 AM\nTransaction ID\t12345678901\nSellers have up to 7 days' });
+eq(await send('sam@yahoo.test', { text: 'From: Team Vinted <no-reply@vinted.com>\nDate: Dec 31, 2026\n\nYour order has been shipped\nTracking code SPXCHI111111111111\nDelivery by Jan 08' }), '200 updated', 'vinted ship'); eq([T.ord_packages.length, T.ord_packages[0].tracking], [1, 'SPXCHI111111111111']);
+// Amazon: the progress bar lists every step, the subject says which one it is
+const amz = (sub: string, x = '') => `---------- Forwarded message ---------\nFrom: Amazon.com <shipment-tracking@amazon.com>\nDate: Wed, Dec 30, 2026 at 9:00 AM\nSubject: ${sub}\nTo: <sam@gmail.test>\n\nOrdered\nShipped\nOut for delivery\nDelivered\nArriving Saturday\nOrder #\n111-1111111-2222222\n${x}`;
+reset(); await send('sam@gmail.test', { text: amz('Ordered: "Blue mug"', 'Grand Total:\t$9.00') }); eq([T.ord_orders.length, T.ord_orders[0].total], [1, 9]);
+for (const [s, want] of [['Shipped: "Blue mug"', 'shipped'], ['Out for delivery: "Blue mug"', 'out'], ['Delivered: "Blue mug"', 'delivered']]) { eq(await send('sam@gmail.test', { text: amz(s, 'Grand Total:\t$9.00') }), '200 updated', s); eq([T.ord_orders.length, T.ord_packages.at(-1).status, T.ord_packages.at(-1).received_at, T.ord_orders[0].completed_at], [1, want, null, null], s); }
+// two packages: later news follows the one that already shipped
+reset(); await send('sam@gmail.test', { text: amz('Ordered: "Mug" and more', 'Arriving January 9\n1 item: Toys\nOrder # 111-1111111-2222222\nGrand Total:\t$9.00') }); eq(T.ord_packages.length, 2);
+for (const s of ['Shipped: "Mug"', 'Out for delivery: "Mug"']) await send('sam@gmail.test', { text: amz(s).replace('Arriving Saturday', 'Arriving tomorrow') }); eq(T.ord_packages.map((p: any) => p.status), ['out', 'ordered']);
+// old order goes straight to history
+reset(); await send('sam@yahoo.test', { text: body(heads.Yahoo).replaceAll('2026', '2025').replace('Jan 4', 'Jan 5') }); eq([T.ord_orders[0].purchase_date, !!T.ord_orders[0].completed_at], ['2025-12-29', true], 'old');
+// strangers, auto-forwarding, Gmail's confirmation, unreadable
+reset(); eq(await send('spam@bad.test', { text: body(heads.Gmail) }), '200 held'); eq([T.ord_orders.length, T.ord_unread.length, /Oak/.test(T.ord_unread[0].body)], [0, 1, false]);
+eq(await send('Walmart.com <help@walmart.com>', { text: body('').trim(), headers: { 'X-Forwarded-For': 'sam@gmail.test orders@jamesgames.test', 'Return-Path': '<sam+caf_=orders=jamesgames.test@gmail.test>' } }), '200 saved', 'auto'); eq([T.ord_orders[0].store, T.ord_orders[0].buyer], ['Walmart', 'Sam']);
+eq(await send('Gmail Team <forwarding-noreply@google.com>', { subject: 'Gmail Forwarding Confirmation - Receive Mail from sam@gmail.test', text: 'Confirm: https://mail-settings.google.com/mail/vf-abc123' }), '200 held'); eq([/Gmail wants/.test(T.ord_unread[1].reason), /vf-abc123/.test(T.ord_unread[1].body)], [true, true]);
+eq(await send('sam@yahoo.test', { text: 'Hi, lunch tomorrow?' }), '200 unread'); eq(await send('sam@yahoo.test', { text: null, html: null }), '200 unread');
+// a failure part way leaves nothing behind, so the retry works
+reset(); failOn = 'POST ord_packages'; eq(await send('sam@yahoo.test', { text: body(heads.Yahoo) }), '500 try again'); eq([T.ord_orders.length, T.ord_mail.length], [0, 0]); failOn = ''; eq(await hook('mail' + Math.max(...Object.keys(mails).map(k => +k.slice(4)))), '200 saved');
+console.log('All inbox checks passed');

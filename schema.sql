@@ -6,6 +6,7 @@ grant usage on schema ord_private to authenticated;
 create table public.ord_households (
   id uuid primary key default gen_random_uuid(),
   name text not null default 'Home',
+  inbox text, -- the address orders are forwarded to
   created_at timestamptz not null default now()
 );
 create table public.ord_members (
@@ -144,3 +145,21 @@ create policy "household packages" on public.ord_packages for all to authenticat
   using (household_id = (select ord_private.my_household())) with check (household_id = (select ord_private.my_household()));
 create policy "household unread" on public.ord_unread for all to authenticated
   using (household_id = (select ord_private.my_household())) with check (household_id = (select ord_private.my_household()));
+
+-- one line per email received, written only by the orders-inbox function
+create table public.ord_mail (
+  id text primary key,
+  household_id uuid not null references public.ord_households(id) on delete cascade,
+  sender text not null default '',
+  subject text not null default '',
+  result text not null default 'working',
+  detail text not null default '',
+  order_id uuid references public.ord_orders(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+create index ord_mail_household on public.ord_mail(household_id, created_at desc);
+create index ord_mail_order on public.ord_mail(order_id);
+alter table public.ord_mail enable row level security;
+revoke all on public.ord_mail from anon, authenticated;
+grant select on public.ord_mail to authenticated;
+create policy "household mail" on public.ord_mail for select to authenticated using (household_id = (select ord_private.my_household()));
