@@ -208,6 +208,16 @@
 
   const STORES = [['Amazon', /amazon\.com/i], ['Walmart', /walmart/i], ['Vinted', /vinted/i], ['Target', /target\.com/i], ['eBay', /ebay\.com/i], ['Etsy', /etsy\.com/i], ['Best Buy', /bestbuy/i], ['Costco', /costco/i], ['Temu', /temu/i], ['Poshmark', /poshmark/i], ['Mercari', /mercari/i]];
 
+  // One spelling per store: curly or straight apostrophes, "&" or "and", a leading "The", ".com", commas and capitals don't matter
+  const storeKey = s => String(s || '').toLowerCase().replace(/&/g, 'and').replace(/^the\s+/, '').replace(/\.com$/, '').replace(/[^a-z0-9]/g, '');
+  const NAMES = ['AdoramaPix', 'ArtsCow', 'Bed Bath & Beyond', 'CamelBak', "The Children's Place", 'Fisher-Price', 'GearBest', 'Jet', 'Jos. A. Bank', "Lands' End", 'Lord & Taylor', 'Meh', 'MeUndies', 'MidwayUSA', 'Vistaprint'];
+  const TYPOS = { colehahn: 'Cole Haan', shuterfly: 'Shutterfly', pgateamsuperstore: 'PGA Tour Superstore' };
+  function cleanStore(name, have) {
+    const k = storeKey(name), tidy = String(name || '').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').trim();
+    if (!k) return tidy;
+    return TYPOS[k] || [...STORES.map(x => x[0]), ...NAMES].find(n => storeKey(n) === k) || (have || []).find(n => storeKey(n) === k) || tidy;
+  }
+
   // Main door: returns {type:'orders'|'package'|'unknown', ...}
   function read(raw) {
     const t = clean(raw).trim();
@@ -276,6 +286,7 @@
       if (r.total == null && /^(?:(?:order |grand )?total|paid|amount|cost|price)?\s*:?\s*\$\s*\d/i.test(l)) { const p = readPaid(l); r.total = p.total; r.payments = p.payments; continue; }
       rest.push(l);
     }
+    r.store = cleanStore(r.store);
     const fromList = 'done' in meta || 'due' in meta;
     if (!r.store || (r.total == null && !r.order_number && !fromList)) return null;
     if (r.total == null && !r.order_number) r.todo.push('check');
@@ -327,5 +338,5 @@
       .replace(/\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b/g, '[phone removed]');
   }
 
-  root.OrderParse = { read, readMany, readReminders, reminder, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, pack, base, cents };
+  root.OrderParse = { read, readMany, readReminders, reminder, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

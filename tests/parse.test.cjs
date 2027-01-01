@@ -14,4 +14,6 @@ assert.deepEqual([rem.good[0].payments.map(p => p.amount), rem.good[0].packages[
 const old = P.readReminders('Shop One\nOrder: 219111\\\\nDec. 1\\\\\\, 2014\\\\n\\\\nReceived one case. \\\\nCharged for 5.\nTags:\nDue: Dec 24, 2014 at 5:00 PM\nDone: Yes\n=====\nShop Two\nOrder:\\\\n007001111155-9000011\\\\nDec. 7\\\\\\, 2014\nTags:\nDue:\nDone: Yes\n=====\nShop Three\nHeadphones\\\\nOrder ID: 162911111184\\\\nNov. 22\\\\\\, 2014\nDue:\nDone: Yes\n=====\nAmazon - socks\nDue:\nDone: Yes');
 assert.deepEqual(old.good.map(o => [o.store, o.order_number, o.purchase_date, o.items, o.packages[0].received_at === null]), [['Shop One', '219111', '2014-12-01', 'Received one case.\nCharged for 5.', false], ['Shop Two', '007001111155-9000011', '2014-12-07', '', false], ['Shop Three', '162911111184', '2014-11-22', 'Headphones', false], ['Amazon', null, null, 'socks', false]]);
 assert(!/Oak|60601|555/.test(P.scrub('12 Oak Street\nChicago, IL 60601\n(312) 555-0100')));
+assert.deepEqual(['Bed, Bath, and Beyond', 'Children\u2019s Place', 'jet.com', 'Macy\u2019s', 'Shoes.com', 'amazon'].map(x => P.cleanStore(x)), ['Bed Bath & Beyond', "The Children's Place", 'Jet', "Macy's", 'Shoes.com', 'Amazon']);
+assert.equal(P.cleanStore('CORNER shop', ['Corner Shop']), 'Corner Shop');
 console.log('All reader checks passed');

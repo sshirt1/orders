@@ -46,13 +46,14 @@ const NEED = { payment: 'how it was paid', items: 'what you bought', date: 'the 
 
 const O_COLS = ['store', 'order_number', 'purchase_date', 'total', 'payments', 'charges', 'mismatch_note', 'title', 'items', 'seller', 'buyer', 'ship_by', 'flag', 'refund_amount', 'return_by', 'notes', 'todo', 'source'];
 const P_COLS = ['order_id', 'label', 'carrier', 'tracking', 'est_from', 'est_to', 'track_date', 'track_deadline', 'status', 'last_event', 'last_event_at', 'received_at'];
+const stores = not => [...new Set(S.orders.map(o => o.store))].filter(s => s !== not);
 const pick = (o, cols) => Object.fromEntries(cols.filter(k => o[k] !== undefined).map(k => [k, o[k] === '' && k !== 'title' && k !== 'items' && k !== 'notes' && k !== 'label' ? null : o[k]]));
-const findSame = o => o.order_number ? S.orders.find(x => x.order_number === o.order_number && x.store.toLowerCase() === (o.store || '').toLowerCase()) : null;
+const findSame = o => o.order_number ? S.orders.find(x => x.order_number === o.order_number && P.storeKey(x.store) === P.storeKey(o.store)) : null;
 // An order this old has almost certainly arrived, so it goes to history instead of the board
 const settle = (o, p) => { const d = p.est_to || p.est_from || o.purchase_date; return !p.received_at && d && P.daysBetween(d, P.today()) > 45 ? { ...p, received_at: d } : p; };
 
 async function saveNew(o, source) {
-  const row = await must(sb.from('ord_orders').insert({ ...pick(o, O_COLS), store: o.store || 'Other', source, household_id: S.me.household_id }).select().single());
+  const row = await must(sb.from('ord_orders').insert({ ...pick(o, O_COLS), store: P.cleanStore(o.store, stores()) || 'Other', source, household_id: S.me.household_id }).select().single());
   try { await must(sb.from('ord_packages').insert((o.packages && o.packages.length ? o.packages : [P.pack({})]).map(p => ({ ...pick(settle(o, p), P_COLS), order_id: row.id, household_id: S.me.household_id })))); }
   catch (e) { await sb.from('ord_orders').delete().eq('id', row.id); throw e; }
   return row;
@@ -126,13 +127,13 @@ function orderState(o) {
 }
 const STATE = { open: ['', 'Open'], received: ['good', 'Received'], issue: ['bad', 'Problem'], refund: ['bad', 'Awaiting refund'], canceled: ['warn', 'Canceled'] };
 function found() {
-  const words = S.q.toLowerCase().split(/\s+/).filter(Boolean);
+  const words = S.q.toLowerCase().replace(/[\u2018\u2019]/g, "'").split(/\s+/).filter(Boolean);
   return S.orders.filter(o => {
     if (S.store && o.store !== S.store) return false;
     if (S.status === 'details') { if (!needs(o).length && !gap(o)) return false; }
     else if (S.status && orderState(o) !== S.status) return false;
     if (!words.length) return true;
-    const hay = [o.store, o.order_number, o.title, o.items, o.seller, o.buyer, o.notes, o.total, full(o.purchase_date), o.purchase_date, ...(o.payments || []).map(p => p.method + ' ' + p.amount + ' ' + (p.last4 || '')), ...packsOf(o).map(p => p.tracking + ' ' + p.label)].join(' ').toLowerCase();
+    const hay = [o.store, o.order_number, o.title, o.items, o.seller, o.buyer, o.notes, o.total, full(o.purchase_date), o.purchase_date, ...(o.payments || []).map(p => p.method + ' ' + p.amount + ' ' + (p.last4 || '')), ...packsOf(o).map(p => p.tracking + ' ' + p.label)].join(' ').toLowerCase().replace(/[\u2018\u2019]/g, "'");
     return words.every(w => hay.includes(w));
   }).sort((a, b) => (b.purchase_date || '') < (a.purchase_date || '') ? -1 : 1);
 }
@@ -145,9 +146,9 @@ function results() {
   }).join('')}</div>${f.length > S.more ? '<div class="acts"><button class="btn" data-act="more">Show more</button></div>' : ''}` : '<p class="empty">No orders match.</p>');
 }
 function vAll() {
-  const stores = [...new Set(S.orders.map(o => o.store))].sort();
+  const list = [...new Set(S.orders.map(o => o.store))].sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
   return `<div class="filters"><input type="search" id="q" placeholder="Search items, numbers, notes" aria-label="Search orders" value="${esc(S.q)}">
-    <select id="fs" aria-label="Store"><option value="">All stores</option>${stores.map(s => `<option ${s === S.store ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
+    <select id="fs" aria-label="Store"><option value="">All stores</option>${list.map(s => `<option ${s === S.store ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
     <select id="ft" aria-label="Status"><option value="">Any status</option>${Object.entries(STATE).map(([k, v]) => `<option value="${k}" ${k === S.status ? 'selected' : ''}>${v[1]}</option>`).join('')}<option value="details" ${S.status === 'details' ? 'selected' : ''}>Needs details</option></select></div><div id="res">${results()}</div>`;
 }
 
@@ -224,6 +225,7 @@ function editSheet(o, id, source, why) {
   S.onSave = async () => {
     const f = $('#of'); if (!f.reportValidity()) return;
     const v = Object.fromEntries(['store', 'order_number', 'purchase_date', 'title', 'items', 'buyer', 'seller', 'flag', 'ship_by', 'return_by', 'notes'].map(k => [k, f.elements[k].value.trim()]));
+    v.store = P.cleanStore(v.store, isNew ? stores() : stores(o.store));
     const num = s => { const n = parseFloat(String(s).replace(/[$,]/g, '')); return isFinite(n) ? n : null; };
     v.total = num(f.elements.total.value); v.refund_amount = num(f.elements.refund_amount.value);
     v.payments = $$('.pay', f).map(r => ({ method: $('[name=pm]', r).value.trim() || 'Card', amount: num($('[name=pa]', r).value), last4: $('[name=p4]', r).value.trim() || undefined })).filter(x => x.amount != null);
@@ -316,7 +318,8 @@ function vMore() {
 }
 let remGood = [];
 function remCheck() {
-  const { good, bad } = P.readReminders($('#rem').value), seen = new Map(), key = o => o.order_number ? o.store.toLowerCase() + '|' + o.order_number : [o.store.toLowerCase(), o.purchase_date, o.total, o.title].join('|');
+  const { good, bad } = P.readReminders($('#rem').value), had = stores(); good.forEach(o => { o.store = P.cleanStore(o.store, had); });
+  const seen = new Map(), key = o => o.order_number ? o.store.toLowerCase() + '|' + o.order_number : [o.store.toLowerCase(), o.purchase_date, o.total, o.title].join('|');
   const loose = new Set(S.orders.filter(o => !o.order_number).map(key)); let dup = 0;
   for (const o of good) { const k = key(o); if (seen.has(k) || (!o.order_number && loose.has(k))) dup++; else seen.set(k, o); }
   remGood = [...seen.values()]; const have = remGood.filter(findSame).length;
