@@ -71,6 +71,7 @@ create table public.ord_packages (
   received_at date,
   track_skip boolean not null default false, -- chose not to add a tracking number
   checked_at timestamptz, -- last SpeedX lookup
+  mail_id text, -- the email an unmatched package came from
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   foreign key (order_id, household_id) references public.ord_orders(id, household_id) on delete cascade
@@ -83,6 +84,7 @@ create table public.ord_unread (
   household_id uuid not null references public.ord_households(id) on delete cascade,
   reason text not null default '',
   body text not null,
+  mail_id text, -- the email it came from
   created_at timestamptz not null default now()
 );
 create index ord_unread_household on public.ord_unread(household_id);
@@ -169,5 +171,5 @@ create policy "household mail" on public.ord_mail for select to authenticated us
 -- what the orders-inbox function may do; it runs as service_role
 grant select on public.ord_members, public.ord_households to service_role;
 grant select, insert, update, delete on public.ord_orders, public.ord_mail to service_role;
-grant select, insert, update on public.ord_packages to service_role;
-grant select, insert on public.ord_unread to service_role;
+grant select, insert, update, delete on public.ord_packages to service_role;
+grant select, insert, delete on public.ord_unread to service_role;

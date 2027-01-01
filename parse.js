@@ -217,21 +217,44 @@
   // Vinted's "Order update for <item>" emails: an item name and maybe a date, never an order or tracking number
   function vintedUpdate(t, ref) {
     const flat = t.replace(/\s+/g, ' '), m = flat.match(/Your order is on its way!?[^.!]*?deliver\w* by (?:the )?(?:end of the day )?(?:on )?([A-Z][a-z]{2,8}\.? \d{1,2})(?:,? \d{4})? for (.{2,200}?)\s*(?:Go to conversation|This email was sent|$)/i);
-    const sub = [...t.matchAll(/^\s*\*?Subject:\*?\s*(?:(?:fwd?|fw|re):\s*)*Order update for\s+(.+)$/gim)].map(x => x[1].trim()).pop();
-    const item = m ? m[2].trim() : sub; if (!item) return null;
-    const status = m || /\bon (?:its|the) way\b/i.test(flat) ? 'shipped' : /(?:has been|was|is) delivered|has arrived/i.test(flat) ? 'delivered' : null; if (!status) return null;
-    return { type: 'package', store: 'Vinted', order_number: null, item, pkg: pack({ tracking: null, track_date: m ? readDate(m[1], ref) : null, track_deadline: !!m, status }) };
+    const sub = re => [...t.matchAll(re)].map(x => x[1].trim()).pop();
+    const done = /order has been marked as delivered/i.test(flat), named = sub(/^\s*\*?Subject:\*?\s*(?:(?:fwd?|fw|re):\s*)*Order update for\s+(.+)$/gim) || sub(/^\s*\*?Subject:\*?\s*(?:(?:fwd?|fw|re):\s*)*(.+?)\s+-\s+Confirmation needed\s*$/gim);
+    // A bundle's subject gives its first item and the text gives the count: "for your bundle of 3 items"
+    const n = m && m[2].match(/^your bundle of (\d+) items?$/i), item = n ? named : (m ? m[2].trim() : named); if (!item) return null;
+    const status = done ? 'delivered' : m || /\bon (?:its|the) way\b/i.test(flat) ? 'shipped' : /(?:has been|was|is) delivered|has arrived/i.test(flat) ? 'delivered' : null; if (!status) return null;
+    const by = done && flat.match(/You have until ([A-Z][a-z]{2,8}\.? \d{1,2}) (\d{1,2}:\d{2} ?[AP]M) to report/i);
+    return { type: 'package', store: 'Vinted', order_number: null, item, count: n ? +n[1] : done ? 0 : 1, pkg: pack({ tracking: null, track_date: m ? readDate(m[1], ref) : null, track_deadline: !!m, status, last_event: done ? 'Vinted says delivered' + (by ? `. Report a problem by ${by[1]}, ${by[2]}` : '') : null }) };
   }
-  // Which orders could an item name belong to? Whole names only. A bundle is matched by how many things are in it,
-  // and a single name never matches one piece of a bundle.
-  function itemMatch(orders, store, item, on) {
+  // Which orders could an item name belong to? Whole names only. count: how many things the email says are in the order, 0 if it doesn't say.
+  function itemMatch(orders, store, item, on, count = 1) {
     const key = s => String(s || '').normalize('NFKC').toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/[^\p{L}\p{N}]+/gu, ' ').trim(), k = key(item), b = item.match(/^Bundle (\d+) items?$/i);
     if (!k) return [];
     return orders.filter(o => {
       if (storeKey(o.store) !== storeKey(store) || o.flag || (o.purchase_date && on && (o.purchase_date > on || daysBetween(o.purchase_date, on) > 60))) return false;
-      const L = linesOf(o.items || '');
-      return b ? L.length === +b[1] : key(o.title) === k || (L.length === 1 && key(L[0]) === k);
+      const L = linesOf(o.items || ''), first = L.length && key(L[0]) === k;
+      if (b) return L.length === +b[1];
+      if (count > 1) return L.length === count && first;
+      return (count === 0 && first) || key(o.title) === k || (L.length === 1 && first);
     });
+  }
+
+  // USPS Informed Delivery "Daily Digest": tracking numbers and dates for everything headed to the address
+  function uspsDigest(t, ref) {
+    if (!/Informed Delivery/i.test(t) || !/inbound package|Expected Today|Awaiting From Sender/i.test(t)) return null;
+    const out = [], on = ref || today(); let part = '', from = [], grab = false, cur = null;
+    for (const l of linesOf(t)) {
+      if (/^(Expected\b.*|Awaiting From Sender|Delivered\b.*|Out for Delivery.*|Available for Pick-?up.*|Outbound|Arriving\b.*|Delayed.*)$/i.test(l) && l.length < 40) { part = l; grab = false; cur = null; continue; }
+      if (/^FROM:/i.test(l)) { from = [l.replace(/^FROM:\s*/i, '')].filter(Boolean); grab = true; cur = null; continue; }
+      const num = l.replace(/\s/g, '').match(/^(?:USPS)?(9[1-5]\d{18,20}|[A-Z]{2}\d{9}US|\d{20,30})$/i);
+      if (num && part && !/outbound/i.test(part)) {
+        const today_ = /today/i.test(part), st = /awaiting/i.test(part) ? 'ordered' : /^delivered/i.test(part) ? 'delivered' : /out for delivery/i.test(part) ? 'out' : 'shipped', who = from.join(' ').slice(0, 60);
+        cur = pack({ carrier: 'USPS', tracking: num[1].toUpperCase(), status: st, track_date: today_ && st !== 'delivered' ? on : null, last_event: 'USPS: ' + (st === 'ordered' ? 'waiting for the sender to ship' : st === 'delivered' ? 'delivered' : st === 'out' ? 'out for delivery' : 'on the way') + (who ? ', from ' + who : ''), last_event_at: on.slice(5).replace('-', '/').replace(/\b0/g, '') });
+        if (!out.some(p => p.tracking === cur.tracking)) out.push(cur); from = []; grab = false; continue;
+      }
+      const est = cur && l.match(/(?:Estimated|Expected) Delivery(?: on)?:?\s*(.+)/i); if (est) { cur.track_date = readDate(est[1], on); continue; }
+      if (grab && from.length < 3 && !/item\(s\)|available to display/i.test(l)) from.push(l);
+    }
+    return { type: 'digest', list: out.map(pkg => ({ type: 'package', store: null, order_number: null, digest: true, pkg })) };
   }
 
   // Shipping emails: matched by order number or tracking number.
@@ -285,6 +308,7 @@
     const ref = sentOn(t), from = senderOf(t), hit = STORES.find(([, re]) => re.test(from)) || STORES.find(([, re]) => re.test(t)), store = hit ? hit[0] : null;
     const day = ref || today();
     const confirms = /thank(?:s| you) for your order|payment has been received|purchase receipt|grand total|order total/i.test(t);
+    const usps = uspsDigest(t, day); if (usps) return usps;
     const vin = !confirms && store === 'Vinted' && !findTracking(t).length && vintedUpdate(t, day); if (vin) return { ...vin, on: day };
     const page = !confirms && trackPage(t, day); if (page) return { type: 'package', store, order_number: orderNo(t), pkg: page };
     const ship = (!confirms || subjectOf(t)) && shipping(t, day, store); if (ship) return ship;
@@ -301,11 +325,12 @@
     return { type: 'unknown', reason: store ? `This doesn't look like the ${store} emails I know how to read.` : "I don't know this store's emails yet.", guess: g };
   }
 
+  const flat = rs => rs.flatMap(r => r.type === 'digest' ? r.list : [r]);
   // Several emails pasted at once
   function readMany(raw, have) {
     const t = clean(raw), at = [...t.matchAll(/^\s*(?:On .{10,160}wrote:|-{3,}\s*Forwarded message\s*-{3,}|Begin forwarded message:)\s*$/gim)].map(m => m.index);
-    if (at.length < 2) return [Object.assign(read(t, have), { raw: t })];
-    return at.map((a, i) => t.slice(a, at[i + 1])).map(x => Object.assign(read(x, have), { raw: x }));
+    if (at.length < 2) return flat([Object.assign(read(t, have), { raw: t })]);
+    return flat(at.map((a, i) => t.slice(a, at[i + 1])).map(x => Object.assign(read(x, have), { raw: x })));
   }
 
   /* ---------- Reminders ---------- */

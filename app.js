@@ -77,6 +77,10 @@ async function autoTrack() {
   if (!due || S.stale) return;
   try { const { data, error } = await sb.functions.invoke('orders-track', { body: {} }); if (error || !data || !data.checked) return; await load(); if (!sheet.open && S.tab === 'board') render(); } catch { /* try again next time */ }
 }
+async function reread(id) {
+  const { data, error } = await sb.functions.invoke('orders-inbox', { body: { reread: id } }); if (error) return toast("Couldn't read it again. Try in a minute.");
+  await refresh(); toast({ unread: "Still can't read this one.", held: 'Still held. Add the sender under More, People.', unmatched: 'Still no order that fits for sure.' }[data.result] || 'Done');
+}
 async function trackNow(id) {
   const { data, error } = await sb.functions.invoke('orders-track', { body: { id } }); if (error) throw error;
   if (data.checked) await refresh(); return data;
@@ -214,7 +218,7 @@ function vMail() {
   return `<div class="card"><h2>Forward it</h2><p class="muted small">Forward an order or shipping email to this address from one of your own.</p>
     <div class="acts" style="align-items:center"><b>${esc(S.inbox)}</b><button class="btn" data-act="copyinbox">Copy</button></div>
     <p class="muted small" style="margin-bottom:0">Yours: ${esc((S.me.emails || []).join(', ') || 'none yet')}. Change these under More, People.</p>
-    ${S.mail.length ? `<details style="margin-top:8px"><summary>Emails received</summary>${S.mail.map(m => `<p class="small"><b>${MAIL[m.result] || esc(m.result)}</b>${m.detail ? ': ' + esc(m.detail) : ''}<br><span class="muted">${esc(m.subject || 'No subject')}, ${new Date(m.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>${m.order_id ? `<br><button class="btn" data-open="${m.order_id}" style="margin-top:6px">Open order</button>` : ''}</p>`).join('')}</details>` : ''}</div>`;
+    ${S.mail.length ? `<details style="margin-top:8px"><summary>Emails received</summary>${S.mail.map(m => `<p class="small"><b>${MAIL[m.result] || esc(m.result)}</b>${m.detail ? ': ' + esc(m.detail) : ''}<br><span class="muted">${esc(m.subject || 'No subject')}, ${new Date(m.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>${m.order_id ? `<br><button class="btn" data-open="${m.order_id}" style="margin-top:6px">Open order</button>` : ['unread', 'held', 'unmatched'].includes(m.result) ? `<br><button class="btn" data-reread="${esc(m.id)}" style="margin-top:6px">Read again</button>` : ''}</p>`).join('')}</details>` : ''}</div>`;
 }
 function vAdd() {
   return `${vMail()}<div class="card"><h2>Paste it in</h2><p class="muted small">An order email, a shipping email, a tracking number, or the text of a tracking page. Several emails at once is fine.</p>
@@ -351,10 +355,11 @@ function suggest(pkg) {
   return S.packages.filter(p => !p.received_at && !p.tracking && orderOf(p) && !orderOf(p).flag && !(pkg.created_on && orderOf(p).purchase_date && orderOf(p).purchase_date > c))
     .map(p => ({ p, o: orderOf(p) })).sort((a, b) => Math.abs(P.daysBetween(a.o.purchase_date || '2000-01-01', c)) - Math.abs(P.daysBetween(b.o.purchase_date || '2000-01-01', c)));
 }
-const pkgUpdate = (was, a) => { const u = {}; for (const k of ['carrier', 'tracking', 'track_date', 'last_event', 'last_event_at']) if (a[k]) u[k] = a[k]; if (a.track_date) u.track_deadline = !!a.track_deadline; if (a.est_to && !a.track_date && was.tracking) { u.track_date = a.est_to; u.track_deadline = false; } else if (a.est_to && !was.est_to) { u.est_from = a.est_from; u.est_to = a.est_to; } if (a.status !== 'ordered') u.status = a.status; return u; };
+const PRANK = { ordered: 0, shipped: 1, out: 2, delivered: 3 };
+const pkgUpdate = (was, a) => { const u = {}; for (const k of ['carrier', 'tracking', 'track_date', 'last_event', 'last_event_at']) if (a[k]) u[k] = a[k]; if (/^\w+ item: /.test(u.last_event || '')) { delete u.last_event; delete u.last_event_at; } if (a.track_date) u.track_deadline = !!a.track_deadline; if (a.est_to && !a.track_date && was.tracking) { u.track_date = a.est_to; u.track_deadline = false; } else if (a.est_to && !was.est_to) { u.est_from = a.est_from; u.est_to = a.est_to; } if (PRANK[a.status] > PRANK[was.status]) u.status = a.status; return u; };
 function packageSheet(r) {
   const a = r.pkg, known = a.tracking && S.packages.find(p => p.tracking === a.tracking), ord = r.order_number && S.orders.find(o => o.order_number === r.order_number);
-  const mine = ord ? packsOf(ord) : [], open = mine.filter(p => !p.received_at), fits = r.item ? P.itemMatch(S.orders, r.store, r.item, r.on).flatMap(o => packsOf(o)).filter(p => !p.received_at) : [], sole = known || (open.length === 1 ? open[0] : fits.length === 1 ? fits[0] : null);
+  const mine = ord ? packsOf(ord) : [], open = mine.filter(p => !p.received_at), fits = r.item ? P.itemMatch(S.orders, r.store, r.item, r.on, r.count).flatMap(o => packsOf(o)).filter(p => !p.received_at) : [], sole = known || (open.length === 1 ? open[0] : fits.length === 1 ? fits[0] : null);
   if (r.item) a.item = `${r.store} item: ${r.item}`;
   const desc = `<dl>${r.item ? `<dt>Item</dt><dd>${esc(r.item)}</dd>` : ''}${a.tracking ? `<dt>Tracking</dt><dd>${esc([a.carrier, a.tracking].filter(Boolean).join(' '))}</dd>` : ''}${r.order_number ? `<dt>Order number</dt><dd>${esc(r.order_number)}</dd>` : ''}${a.track_date || a.est_to ? `<dt>Arrives</dt><dd>${a.track_deadline ? 'by ' : ''}${day(a.track_date || a.est_to)}</dd>` : ''}${a.last_event ? `<dt>Latest</dt><dd>${esc(a.last_event)}, ${esc(a.last_event_at)}</dd>` : ''}</dl>`;
   if (sole) {
@@ -376,11 +381,12 @@ function packageSheet(r) {
   };
 }
 function looseSheet(p) {
-  const opts = suggest({});
+  const gapTo = x => due(x.p) && due(p) ? Math.abs(P.daysBetween(due(p), due(x.p))) : due(p) || (due(x.p) && p.status === 'ordered') ? 500 : 400;
+  const opts = suggest({}).sort((a, b) => gapTo(a) - gapTo(b)); // closest arrival date first; the person still decides
   openSheet(p.label || 'Unmatched package', `<dl><dt>Tracking</dt><dd>${esc([p.carrier, p.tracking].filter(Boolean).join(' ') || 'None')}</dd>${due(p) ? `<dt>Arrives</dt><dd>${p.track_deadline ? 'by ' : ''}${day(due(p))}</dd>` : ''}${p.last_event ? `<dt>Latest</dt><dd>${esc(p.last_event)}</dd>` : ''}</dl>
     ${p.tracking ? `<div class="acts"><a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a></div>` : ''}
-    <label>Order<select id="pto"><option value="alone">Not one of my orders</option>${opts.map(({ p: x, o }) => `<option value="${x.id}">${esc((o.title || o.store).slice(0, 60))} (${esc(o.store)})</option>`).join('')}</select></label><label id="pname">Name <span class="hint">such as Work laptop</span><input name="plabel" value="${esc(p.label)}"></label>`,
-    `<button class="btn bad" data-act="delpack" data-id="${p.id}">Delete</button><button class="btn main" data-act="save">Save</button>`);
+    <label>Order<select id="pto"><option value="alone">Not one of my orders</option>${opts.map(({ p: x, o }) => `<option value="${x.id}">${esc((o.title || o.store).slice(0, 60))} (${esc(o.store)}${due(x) ? ', due ' + day(due(x), { month: 'short', day: 'numeric' }) : ''})</option>`).join('')}</select></label><label id="pname">Name <span class="hint">such as Work laptop</span><input name="plabel" value="${esc(p.label)}"></label>`,
+    `${p.tracking ? `<button class="btn" data-act="hidepack" data-id="${p.id}">Not mine, hide it</button>` : `<button class="btn bad" data-act="delpack" data-id="${p.id}">Delete</button>`}<button class="btn main" data-act="save">Save</button>`);
   S.onSave = async () => {
     const t = opts.find(x => x.p.id === $('#pto').value), nm = $('[name=plabel]').value.trim();
     if (t) { await must(sb.from('ord_packages').delete().eq('id', p.id)); try { await must(sb.from('ord_packages').update(pkgUpdate(t.p, p)).eq('id', t.p.id)); } catch (e) { await sb.from('ord_packages').insert({ ...pick(p, P_COLS), household_id: S.me.household_id }); throw e; } }
@@ -510,6 +516,7 @@ const ACT = {
   addpack: () => { const n = $$('.pk').length; $('#packs').insertAdjacentHTML('beforeend', packBox(P.pack({}), n, n + 1)); },
   cleargap: async b => { const v = $('#gapnote').value.trim(); if (!v) { $('#gapnote').focus(); return toast('Add a short reason first.'); } await must(sb.from('ord_orders').update({ mismatch_note: v }).eq('id', b.dataset.id)); await refresh(); viewSheet(b.dataset.id); },
   delorder: async b => { if (!confirm('Delete this order and its packages? This cannot be undone.')) return; await must(sb.from('ord_orders').delete().eq('id', b.dataset.id)); closeSheet(); await refresh(); toast('Deleted'); },
+  hidepack: async b => { await must(sb.from('ord_packages').update({ received_at: P.today() }).eq('id', b.dataset.id)); closeSheet(); await refresh(); toast('Hidden'); },
   delpack: async b => { if (!confirm('Delete this package? This cannot be undone.')) return; await must(sb.from('ord_packages').delete().eq('id', b.dataset.id)); closeSheet(); await refresh(); toast('Deleted'); },
   done: b => setOrder(b.dataset.id, { completed_at: P.today(), flag: null }, 'Completed'), refunded: b => setOrder(b.dataset.id, { completed_at: P.today(), flag: 'canceled' }, 'Marked refunded'),
   reopen: b => setOrder(b.dataset.id, { completed_at: null, flag: null }, 'Reopened'), wrong: b => wrongSheet(S.orders.find(o => o.id === b.dataset.id)),
@@ -545,6 +552,12 @@ document.addEventListener('click', async e => {
     const a = r && r.type === 'package' && r.pkg.tracking ? r.pkg : /^(?=.*\d{5})[A-Z0-9]{8,40}$/.test(num) ? P.pack({ tracking: num, carrier: P.carrierOf(num), status: 'shipped' }) : null;
     if (!a) { box.focus(); return toast(t ? "That doesn't look like a tracking number." : 'Type or paste the tracking number first.'); }
     const dup = S.packages.find(x => x.tracking === a.tracking && x.id !== p.id);
+    if (dup && !dup.order_id && !dup.label) { // USPS already told us about this one: join the two
+      await must(sb.from('ord_packages').delete().eq('id', dup.id));
+      try { await must(sb.from('ord_packages').update(pkgUpdate({ ...p, ...pkgUpdate(p, a) }, { ...dup, carrier: dup.carrier || a.carrier })).eq('id', p.id)); if (a.track_date || a.last_event) await must(sb.from('ord_packages').update(pkgUpdate(p, a)).eq('id', p.id)); }
+      catch (e) { await sb.from('ord_packages').insert({ ...pick(dup, P_COLS), household_id: S.me.household_id }); throw e; }
+      await refresh(); viewSheet(p.order_id); return toast('Matched with the package from ' + (dup.carrier || 'the carrier'));
+    }
     if (dup) { const o = orderOf(dup); return toast(`That number is already on ${o ? o.title || o.store + ' order' : dup.label || 'a package with no order. Open it on Arriving to match it'}.`); }
     await must(sb.from('ord_packages').update(pkgUpdate(p, a)).eq('id', p.id)); await refresh(); viewSheet(p.order_id); toast('Tracking saved');
     if (a.carrier === 'SpeedX') try { if ((await trackNow(p.id)).checked && sheet.open && $('[data-check="' + p.id + '"]')) viewSheet(p.order_id); } catch { /* it will look again later */ }
@@ -555,7 +568,8 @@ document.addEventListener('click', async e => {
     if (sheet.open && p.order_id) viewSheet(p.order_id); const o2 = orderOf(p); toast(d.ungot ? 'Moved back to open' : o2 && orderState(o2) === 'received' ? 'Received. Confirm it under Received.' : 'Marked received');
   });
   if (d.copy) { const u = S.unread.find(x => x.id === d.copy); return copy(`ORDERS APP: couldn't read this\nReason: ${u.reason}\nSaved: ${u.created_at}\n---\n${u.body}`); }
-  if (d.again) return run(async () => { const u = S.unread.find(x => x.id === d.again), r = P.read(u.body, stores()); if (r.type === 'unknown') return toast("Still can't read this one."); await must(sb.from('ord_unread').delete().eq('id', u.id)); await load(); S.queue = [{ ...r, raw: u.body }]; next(); });
+  if (d.reread) return run(() => reread(d.reread));
+  if (d.again) return run(async () => { const u = S.unread.find(x => x.id === d.again); if (u.mail_id) return reread(u.mail_id); const r = P.read(u.body, stores()); if (r.type === 'unknown') return toast("Still can't read this one."); await must(sb.from('ord_unread').delete().eq('id', u.id)); await load(); S.queue = [{ ...r, raw: u.body }]; next(); });
   if (d.drop) return run(async () => { await must(sb.from('ord_unread').delete().eq('id', d.drop)); await refresh(); });
   if (d.remove) return run(async () => { if (!confirm('Remove this person? They will no longer see the list.')) return; await must(sb.from('ord_members').delete().eq('user_id', d.remove)); await refresh(); });
 });

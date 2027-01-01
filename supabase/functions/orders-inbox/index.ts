@@ -93,8 +93,9 @@ function change(was: any, a: any) {
   if (RANK[a.status] > RANK[was.status]) u.status = a.status;
   return u;
 }
-async function savePackage(H: string, buyer: string, r: any) {
+async function savePackage(H: string, buyer: string, r: any, mail: string) {
   const a = r.pkg, known = a.tracking && (await db(`ord_packages?household_id=eq.${H}&tracking=eq.${encodeURIComponent(a.tracking)}&select=*`))[0];
+  if (known?.received_at) return { result: 'ignored', detail: known.label || known.tracking, order_id: known.order_id || null };
   let to = known || null, order = r.order_number ? await findOrder(H, r.store, r.order_number) : null;
   if (!to && order) {
     const open = (await packs(H, order.id)).filter((p: any) => !p.received_at), free = open.filter((p: any) => !p.tracking || !a.tracking);
@@ -106,11 +107,11 @@ async function savePackage(H: string, buyer: string, r: any) {
   }
   let item = '';
   if (!to && !order && r.item) { // only an item name, as with Vinted: it must fit exactly one order, otherwise a person decides
-    const fits = P.itemMatch(await db(`ord_orders?household_id=eq.${H}&store=eq.${encodeURIComponent(r.store)}&select=*,ord_packages(*)&order=created_at.desc&limit=500`), r.store, r.item, r.on);
+    const fits = P.itemMatch(await db(`ord_orders?household_id=eq.${H}&store=eq.${encodeURIComponent(r.store)}&select=*,ord_packages(*)&order=created_at.desc&limit=500`), r.store, r.item, r.on, r.count);
     const live = fits.filter((o: any) => !o.completed_at && o.ord_packages.some((p: any) => !p.received_at));
     if (fits.length === 1 && !live.length) return { result: 'ignored', detail: `${fits[0].title} is already received`, order_id: fits[0].id };
     if (live.length === 1 && live[0].ord_packages.length === 1) { order = live[0]; to = order.ord_packages[0]; }
-    else { item = `${r.store} item: ${r.item}`; to = (await db(`ord_packages?household_id=eq.${H}&order_id=is.null&received_at=is.null&last_event=eq.${encodeURIComponent(item)}&select=*`))[0] || null; }
+    else { item = `${r.store} item: ${r.item}${r.count > 1 ? ` (bundle of ${r.count})` : ''}`; to = (await db(`ord_packages?household_id=eq.${H}&order_id=is.null&received_at=is.null&last_event=eq.${encodeURIComponent(item)}&select=*`))[0] || null; }
   }
   if (to) {
     const u = change(to, a); if (Object.keys(u).length) await db(`ord_packages?id=eq.${to.id}`, 'PATCH', u);
@@ -118,10 +119,10 @@ async function savePackage(H: string, buyer: string, r: any) {
     return { result: o || to.label || !item ? 'updated' : 'unmatched', detail: o?.title || to.label || r.item || a.tracking || '', order_id: o?.id || null };
   }
   if (r.order_number && r.store) { const row = await addOrder(H, buyer, { ...P.base(r.store, r.order_number, null), title: `${r.store} order`, todo: ['items', 'payment', 'date'], packages: [a] }); return { result: 'saved', detail: row.title, order_id: row.id }; }
-  await db('ord_packages', 'POST', { ...P.pack({}), ...pick(a, K), ...(item ? { last_event: item } : {}), household_id: H });
+  await db('ord_packages', 'POST', { ...P.pack({}), ...pick(a, K), ...(item ? { last_event: item } : {}), mail_id: mail, household_id: H });
   return { result: 'unmatched', detail: r.item || a.tracking || '', order_id: null };
 }
-const keep = (H: string, reason: string, text: string, asIs = false) => db('ord_unread', 'POST', { household_id: H, reason, body: (asIs ? text : P.scrub(text)).slice(0, 30000) });
+const keep = (H: string, reason: string, text: string, asIs = false, mail: string | null = null) => db('ord_unread', 'POST', { household_id: H, reason, mail_id: mail, body: (asIs ? text : P.scrub(text)).slice(0, 30000) });
 
 async function handle(id: string) {
   const res = await fetch(`https://api.resend.com/emails/receiving/${encodeURIComponent(id)}`, { headers: { authorization: `Bearer ${env('RESEND_API_KEY').trim()}` } });
@@ -142,24 +143,50 @@ async function handle(id: string) {
     if (!me) {
       const n = (await db(`ord_unread?household_id=eq.${H}&select=id&limit=200`)).length;
       const gmail = /@google\.com$/.test(addr) && /forward/i.test(subject); // its link must survive intact
-      if (n < 200) await keep(H, gmail ? 'Gmail wants you to confirm forwarding. Open the link in this email.' : `Held: ${addr || 'the sender'} isn't on your list. If it's yours, add it under More, People, then tap Try again.`, `Subject: ${subject}\n${text}`, gmail);
+      if (n < 200) await keep(H, gmail ? 'Gmail wants you to confirm forwarding. Open the link in this email.' : `Held: ${addr || 'the sender'} isn't on your list. If it's yours, add it under More, People, then tap Try again.`, `Subject: ${subject}\n${text}`, gmail, id);
       await finish({ result: 'held', detail: addr }); return 'held';
     }
-    let last: any = null;
+    let last: any = null; const usps: string[] = [];
     for (const r of reads) {
       if (r.type === 'orders') for (const o of r.orders) last = await saveOrder(H, me.name, o);
-      else if (r.type === 'package') last = await savePackage(H, me.name, r);
-      else { await keep(H, r.reason, `Subject: ${subject}\n${r.raw || text}`); last = { result: 'unread', detail: r.reason }; }
+      else if (r.type === 'package') { last = await savePackage(H, me.name, r, id); if (r.digest) usps.push(last.result); }
+      else { await keep(H, r.reason, `Subject: ${subject}\n${r.raw || text}`, false, id); last = { result: 'unread', detail: r.reason }; }
     }
+    if (usps.length) { const n = usps.filter(x => x === 'unmatched').length; last = { result: 'updated', detail: `${usps.length} USPS package${usps.length > 1 ? 's' : ''}${n ? `, ${n} not matched to an order yet` : ''}`, order_id: null }; }
+    if (!last) last = { result: 'ignored', detail: 'No packages listed', order_id: null };
     await finish(last); return last.result;
   } catch (e) { await db(`ord_mail?id=eq.${encodeURIComponent(id)}`, 'DELETE').catch(() => {}); throw e; }
 }
 
+// Read an email again, after the reader has learned something new or an address was added. What it left behind last time is replaced.
+async function reread(id: string) {
+  const q = encodeURIComponent(id), [was] = await db(`ord_mail?id=eq.${q}&select=*`); if (!was || !['unread', 'held', 'unmatched'].includes(was.result)) return 'nothing to do';
+  const old = await db(`ord_unread?mail_id=eq.${q}&select=id`), loose = await db(`ord_packages?mail_id=eq.${q}&order_id=is.null&received_at=is.null&label=eq.`, 'DELETE');
+  await db(`ord_mail?id=eq.${q}`, 'DELETE');
+  let result; try { result = await handle(id); }
+  catch (e) { await db('ord_mail', 'POST', was); if (loose.length) await db('ord_packages', 'POST', loose); throw e; } // put everything back
+  for (const u of old) await db(`ord_unread?id=eq.${u.id}`, 'DELETE');
+  return result;
+}
+const cors = { 'access-control-allow-origin': 'https://orders.jamesgames.online', 'access-control-allow-headers': 'authorization, x-client-info, apikey, content-type', 'access-control-allow-methods': 'POST, OPTIONS' };
+// From the app: the signed-in person may only re-read emails the database lets them see
+async function asked(req: Request, body: string) {
+  const say = (x: unknown, status = 200) => new Response(JSON.stringify(x), { status, headers: { ...cors, 'content-type': 'application/json' } });
+  try {
+    const id = JSON.parse(body).reread, r = await fetch(`${env('SUPABASE_URL')}/rest/v1/ord_mail?id=eq.${encodeURIComponent(String(id))}&select=id`, { headers: { authorization: req.headers.get('authorization')!, apikey: req.headers.get('apikey') || '' } });
+    if (!r.ok || !(await r.json()).length) return say({ error: 'Not found' }, 404);
+    return say({ result: await reread(String(id)) });
+  } catch (e) { console.error(String((e as Error).message || e)); return say({ error: 'Try again' }, 500); }
+}
+
 Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   if (req.method !== 'POST') return new Response('ok');
   const body = await req.text();
+  if (!req.headers.get('svix-id') && req.headers.get('authorization')) return asked(req, body);
   if (!await signed(req, body)) return new Response('bad signature', { status: 401 });
   const ev = JSON.parse(body);
+  if (ev.type === 'orders.reread') { const out: any = {}; for (const id of ev.ids) out[id] = await reread(id).catch(e => 'failed: ' + e.message); return new Response(JSON.stringify(out)); }
   if (ev.type !== 'email.received' || !ev.data?.email_id) return new Response('ignored');
   try { return new Response(await handle(ev.data.email_id)); }
   catch (e) { console.error(String((e as Error).message || e)); return new Response('try again', { status: 500 }); }
