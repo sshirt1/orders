@@ -101,3 +101,5 @@ summary{font-weight:700;font-size:17px;cursor:pointer}details[open] summary{marg
 .pair{display:flex;flex-direction:column;gap:6px;flex:none}
 .step{margin-bottom:14px}.step p{margin:10px 0 0;width:100%}.step .acts p{margin:0}
 textarea.one{min-height:48px;height:48px;resize:none}
+.want{flex-basis:100%;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:0 0 12px;font-size:15px}.want span{flex:1 1 auto;color:var(--muted)}
+.row:has(.want){flex-wrap:wrap}

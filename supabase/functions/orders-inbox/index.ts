@@ -104,18 +104,22 @@ async function savePackage(H: string, buyer: string, r: any) {
     if (!to && !open.length) return { result: 'ignored', detail: `${order.title} is already received`, order_id: order.id };
     if (!to) { await db('ord_packages', 'POST', { ...P.pack({}), ...pick(a, K), order_id: order.id, household_id: H }); return { result: 'updated', detail: order.title, order_id: order.id }; }
   }
-  if (!to && !order && !r.order_number && r.store) { // no order number, as with Vinted: match only when there is exactly one candidate
-    const c = (await db(`ord_orders?household_id=eq.${H}&store=eq.${encodeURIComponent(r.store)}&completed_at=is.null&flag=is.null&select=*,ord_packages(*)`)).filter((o: any) => o.ord_packages.length === 1 && !o.ord_packages[0].received_at && !o.ord_packages[0].tracking);
-    if (c.length === 1) { order = c[0]; to = c[0].ord_packages[0]; }
+  let item = '';
+  if (!to && !order && r.item) { // only an item name, as with Vinted: it must fit exactly one order, otherwise a person decides
+    const fits = P.itemMatch(await db(`ord_orders?household_id=eq.${H}&store=eq.${encodeURIComponent(r.store)}&select=*,ord_packages(*)&order=created_at.desc&limit=500`), r.store, r.item, r.on);
+    const live = fits.filter((o: any) => !o.completed_at && o.ord_packages.some((p: any) => !p.received_at));
+    if (fits.length === 1 && !live.length) return { result: 'ignored', detail: `${fits[0].title} is already received`, order_id: fits[0].id };
+    if (live.length === 1 && live[0].ord_packages.length === 1) { order = live[0]; to = order.ord_packages[0]; }
+    else { item = `${r.store} item: ${r.item}`; to = (await db(`ord_packages?household_id=eq.${H}&order_id=is.null&received_at=is.null&last_event=eq.${encodeURIComponent(item)}&select=*`))[0] || null; }
   }
   if (to) {
     const u = change(to, a); if (Object.keys(u).length) await db(`ord_packages?id=eq.${to.id}`, 'PATCH', u);
     const o = order || (to.order_id && (await db(`ord_orders?id=eq.${to.order_id}&select=id,title`))[0]);
-    return { result: 'updated', detail: o?.title || to.label || a.tracking || '', order_id: o?.id || null };
+    return { result: o || to.label || !item ? 'updated' : 'unmatched', detail: o?.title || to.label || r.item || a.tracking || '', order_id: o?.id || null };
   }
   if (r.order_number && r.store) { const row = await addOrder(H, buyer, { ...P.base(r.store, r.order_number, null), title: `${r.store} order`, todo: ['items', 'payment', 'date'], packages: [a] }); return { result: 'saved', detail: row.title, order_id: row.id }; }
-  await db('ord_packages', 'POST', { ...P.pack({}), ...pick(a, K), household_id: H });
-  return { result: 'unmatched', detail: a.tracking || '', order_id: null };
+  await db('ord_packages', 'POST', { ...P.pack({}), ...pick(a, K), ...(item ? { last_event: item } : {}), household_id: H });
+  return { result: 'unmatched', detail: r.item || a.tracking || '', order_id: null };
 }
 const keep = (H: string, reason: string, text: string, asIs = false) => db('ord_unread', 'POST', { household_id: H, reason, body: (asIs ? text : P.scrub(text)).slice(0, 30000) });
 

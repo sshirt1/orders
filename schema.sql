@@ -69,6 +69,7 @@ create table public.ord_packages (
   last_event text,
   last_event_at text,
   received_at date,
+  track_skip boolean not null default false, -- chose not to add a tracking number
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   foreign key (order_id, household_id) references public.ord_orders(id, household_id) on delete cascade

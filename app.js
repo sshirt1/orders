@@ -99,6 +99,8 @@ function boardGroups() {
   out.forEach(g => g.list.sort((a, b) => (due(a) || '9') < (due(b) || '9') ? -1 : 1));
   return out;
 }
+// Shipped, but the email had no tracking number. Amazon and Walmart deliver much of their own, so those don't ask.
+const wantsNumber = p => { const o = orderOf(p); return !!(o && !p.tracking && !p.track_skip && !p.received_at && (p.status === 'shipped' || p.status === 'out') && !/^(Amazon|Walmart)$/.test(o.store)); };
 function packRow(p) {
   const o = orderOf(p), d = due(p), sib = o ? packsOf(o) : [];
   const title = (!p.confirm && sib.length > 1 && p.label) || (o && o.title) || p.label || p.tracking || 'Package';
@@ -111,12 +113,13 @@ function packRow(p) {
   if (needs(o).length) tags.push(['warn', 'Needs details']);
   if (gap(o)) tags.push(['warn', 'Off by ' + usd(Math.abs(gap(o).off))]);
   const meta = [o ? o.store : p.carrier, o && o.buyer, sib.length > 1 && !p.confirm ? `package ${sib.findIndex(x => x.id === p.id) + 1} of ${sib.length}` : '', o && p.carrier].filter(Boolean).join(' · ');
+  const want = !p.confirm && wantsNumber(p);
   const change = !p.confirm && p.track_date && p.est_to && p.track_date !== p.est_to ? `Store said ${day(p.est_to)}` : '';
   return `<div class="row"><button class="open" data-open="${o ? o.id : ''}" data-pack="${p.id}">
     <div class="t">${esc(title)}</div><div class="m">${esc(meta)}</div>
     ${p.last_event && !p.confirm ? `<div class="m">${esc(p.last_event)}${p.last_event_at ? ', ' + esc(p.last_event_at) : ''}</div>` : ''}${change ? `<div class="m">${esc(change)}</div>` : ''}
     ${tags.length ? `<div class="tags">${tags.map(t => `<span class="tag ${t[0]}">${esc(t[1])}</span>`).join('')}</div>` : ''}</button>
-    ${p.confirm ? `<div class="pair"><button class="btn got main" data-act="done" data-id="${o.id}" aria-label="All good: ${esc(title)}">All good</button><button class="btn got" data-act="wrong" data-id="${o.id}" aria-label="Report a problem: ${esc(title)}">Problem</button></div>` : p.id && !p.noGot && (o || p.label) ? `<button class="btn got" data-got="${p.id}" aria-label="Mark received: ${esc(title)}">Received</button>` : ''}</div>`;
+    ${p.confirm ? `<div class="pair"><button class="btn got main" data-act="done" data-id="${o.id}" aria-label="All good: ${esc(title)}">All good</button><button class="btn got" data-act="wrong" data-id="${o.id}" aria-label="Report a problem: ${esc(title)}">Problem</button></div>` : p.id && !p.noGot && (o || p.label) ? `<button class="btn got" data-got="${p.id}" aria-label="Mark received: ${esc(title)}">Received</button>` : ''}${want ? `<div class="want"><span>No tracking number yet</span><button class="btn" data-number="${o.id}">Add number</button><button class="btn" data-skip="${p.id}">Ignore</button></div>` : ''}</div>`;
 }
 function vBoard() {
   const g = boardGroups();
@@ -340,15 +343,16 @@ function suggest(pkg) {
 const pkgUpdate = (was, a) => { const u = {}; for (const k of ['carrier', 'tracking', 'track_date', 'last_event', 'last_event_at']) if (a[k]) u[k] = a[k]; if (a.track_date) u.track_deadline = !!a.track_deadline; if (a.est_to && !a.track_date && was.tracking) { u.track_date = a.est_to; u.track_deadline = false; } else if (a.est_to && !was.est_to) { u.est_from = a.est_from; u.est_to = a.est_to; } if (a.status !== 'ordered') u.status = a.status; return u; };
 function packageSheet(r) {
   const a = r.pkg, known = a.tracking && S.packages.find(p => p.tracking === a.tracking), ord = r.order_number && S.orders.find(o => o.order_number === r.order_number);
-  const mine = ord ? packsOf(ord) : [], open = mine.filter(p => !p.received_at), sole = known || (open.length === 1 ? open[0] : null);
-  const desc = `<dl>${a.tracking ? `<dt>Tracking</dt><dd>${esc([a.carrier, a.tracking].filter(Boolean).join(' '))}</dd>` : ''}${r.order_number ? `<dt>Order number</dt><dd>${esc(r.order_number)}</dd>` : ''}${a.track_date || a.est_to ? `<dt>Arrives</dt><dd>${a.track_deadline ? 'by ' : ''}${day(a.track_date || a.est_to)}</dd>` : ''}${a.last_event ? `<dt>Latest</dt><dd>${esc(a.last_event)}, ${esc(a.last_event_at)}</dd>` : ''}</dl>`;
+  const mine = ord ? packsOf(ord) : [], open = mine.filter(p => !p.received_at), fits = r.item ? P.itemMatch(S.orders, r.store, r.item, r.on).flatMap(o => packsOf(o)).filter(p => !p.received_at) : [], sole = known || (open.length === 1 ? open[0] : fits.length === 1 ? fits[0] : null);
+  if (r.item) a.item = `${r.store} item: ${r.item}`;
+  const desc = `<dl>${r.item ? `<dt>Item</dt><dd>${esc(r.item)}</dd>` : ''}${a.tracking ? `<dt>Tracking</dt><dd>${esc([a.carrier, a.tracking].filter(Boolean).join(' '))}</dd>` : ''}${r.order_number ? `<dt>Order number</dt><dd>${esc(r.order_number)}</dd>` : ''}${a.track_date || a.est_to ? `<dt>Arrives</dt><dd>${a.track_deadline ? 'by ' : ''}${day(a.track_date || a.est_to)}</dd>` : ''}${a.last_event ? `<dt>Latest</dt><dd>${esc(a.last_event)}, ${esc(a.last_event_at)}</dd>` : ''}</dl>`;
   if (sole) {
     const o = orderOf(sole);
     openSheet('Update this package', `${desc}<p>This matches <b>${esc((o && o.title) || sole.label || 'a saved package')}</b>.</p>`, `<button class="btn" data-act="skip">Skip</button><button class="btn main" data-act="save">Update</button>`);
     S.onSave = async () => { await must(sb.from('ord_packages').update(pkgUpdate(sole, a)).eq('id', sole.id)); toast('Updated'); await load(); next(); };
     return;
   }
-  const opts = ord && open.length ? open.map(p => ({ p, o: ord })) : suggest(a);
+  const opts = ord && open.length ? open.map(p => ({ p, o: ord })) : fits.length ? fits.map(p => ({ p, o: orderOf(p) })) : suggest(a);
   openSheet('Which order is this for?', `${desc}<label>Order<select id="pto">${opts.map(({ p, o }) => `<option value="${p.id}">${esc(((packsOf(o).length > 1 && p.label) || o.title || o.store).slice(0, 60))} (${esc(o.store)}${o.purchase_date ? ', ' + day(o.purchase_date, { month: 'short', day: 'numeric' }) : ''})</option>`).join('')}<option value="alone">Not one of my orders (name it)</option><option value="later" ${opts.length ? '' : 'selected'}>Decide later</option></select></label>
     <label id="pname" hidden>Name <span class="hint">such as Work laptop</span><input name="plabel"></label>`, `<button class="btn" data-act="skip">Skip</button><button class="btn main" data-act="save">Save</button>`);
   S.onSave = async () => {
@@ -356,7 +360,7 @@ function packageSheet(r) {
     if (to === 'alone' && !nm) { $('[name=plabel]').focus(); return toast('Give it a name first.'); }
     const t = opts.find(x => x.p.id === to);
     if (t) await must(sb.from('ord_packages').update(pkgUpdate(t.p, a)).eq('id', t.p.id));
-    else await must(sb.from('ord_packages').insert({ ...pick(a, P_COLS), label: to === 'alone' ? nm : '', household_id: S.me.household_id }));
+    else await must(sb.from('ord_packages').insert({ ...pick(a, P_COLS), last_event: a.last_event || a.item || null, label: to === 'alone' ? nm : '', household_id: S.me.household_id }));
     toast('Saved'); await load(); next();
   };
 }
@@ -517,6 +521,8 @@ document.addEventListener('click', async e => {
   if (d.pack) return looseSheet(S.packages.find(p => p.id === d.pack));
   const run = async fn => { b.disabled = true; try { await fn(); } catch (err) { toast(friendly(err)); } finally { b.disabled = false; } };
   if (d.act && ACT[d.act]) { if (b.tagName === 'A') e.preventDefault(); return run(() => ACT[d.act](b)); }
+  if (d.number) { viewSheet(d.number); const t = $('textarea.one', sheet); if (t) { t.scrollIntoView({ block: 'center' }); t.focus(); } return; }
+  if (d.skip) return run(async () => { await must(sb.from('ord_packages').update({ track_skip: true }).eq('id', d.skip)); await refresh(); toast("OK, it won't ask again for this one."); });
   if (d.track) return run(async () => {
     const p = S.packages.find(x => x.id === d.track), box = $('#tn-' + d.track), t = box.value.trim(), r = t && P.read(t, stores()), num = t.replace(/[\s-]/g, '').toUpperCase();
     const a = r && r.type === 'package' && r.pkg.tracking ? r.pkg : /^(?=.*\d{5})[A-Z0-9]{8,40}$/.test(num) ? P.pack({ tracking: num, carrier: P.carrierOf(num), status: 'shipped' }) : null;

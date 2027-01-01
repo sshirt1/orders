@@ -214,6 +214,26 @@
     return null;
   }
 
+  // Vinted's "Order update for <item>" emails: an item name and maybe a date, never an order or tracking number
+  function vintedUpdate(t, ref) {
+    const flat = t.replace(/\s+/g, ' '), m = flat.match(/Your order is on its way!?[^.!]*?deliver\w* by (?:the )?(?:end of the day )?(?:on )?([A-Z][a-z]{2,8}\.? \d{1,2})(?:,? \d{4})? for (.{2,200}?)\s*(?:Go to conversation|This email was sent|$)/i);
+    const sub = [...t.matchAll(/^\s*\*?Subject:\*?\s*(?:(?:fwd?|fw|re):\s*)*Order update for\s+(.+)$/gim)].map(x => x[1].trim()).pop();
+    const item = m ? m[2].trim() : sub; if (!item) return null;
+    const status = m || /\bon (?:its|the) way\b/i.test(flat) ? 'shipped' : /(?:has been|was|is) delivered|has arrived/i.test(flat) ? 'delivered' : null; if (!status) return null;
+    return { type: 'package', store: 'Vinted', order_number: null, item, pkg: pack({ tracking: null, track_date: m ? readDate(m[1], ref) : null, track_deadline: !!m, status }) };
+  }
+  // Which orders could an item name belong to? Whole names only. A bundle is matched by how many things are in it,
+  // and a single name never matches one piece of a bundle.
+  function itemMatch(orders, store, item, on) {
+    const key = s => String(s || '').normalize('NFKC').toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/[^\p{L}\p{N}]+/gu, ' ').trim(), k = key(item), b = item.match(/^Bundle (\d+) items?$/i);
+    if (!k) return [];
+    return orders.filter(o => {
+      if (storeKey(o.store) !== storeKey(store) || o.flag || (o.purchase_date && on && (o.purchase_date > on || daysBetween(o.purchase_date, on) > 60))) return false;
+      const L = linesOf(o.items || '');
+      return b ? L.length === +b[1] : key(o.title) === k || (L.length === 1 && key(L[0]) === k);
+    });
+  }
+
   // Shipping emails: matched by order number or tracking number.
   function shipping(t, ref, store) {
     // Lines that are only a step name are the progress bar, which lists every step
@@ -265,6 +285,7 @@
     const ref = sentOn(t), from = senderOf(t), hit = STORES.find(([, re]) => re.test(from)) || STORES.find(([, re]) => re.test(t)), store = hit ? hit[0] : null;
     const day = ref || today();
     const confirms = /thank(?:s| you) for your order|payment has been received|purchase receipt|grand total|order total/i.test(t);
+    const vin = !confirms && store === 'Vinted' && !findTracking(t).length && vintedUpdate(t, day); if (vin) return { ...vin, on: day };
     const page = !confirms && trackPage(t, day); if (page) return { type: 'package', store, order_number: orderNo(t), pkg: page };
     const ship = (!confirms || subjectOf(t)) && shipping(t, day, store); if (ship) return ship;
     const fn = { Amazon: amazon, Walmart: walmart, Vinted: vinted }[store], got = fn && fn(t, day);
@@ -437,5 +458,5 @@
       .replace(/\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b/g, '[phone removed]');
   }
 
-  root.OrderParse = { read, readMany, readReminders, reminder, sortEntry, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents, sentOn, senderOf };
+  root.OrderParse = { read, readMany, readReminders, reminder, sortEntry, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents, sentOn, senderOf, itemMatch };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
