@@ -86,3 +86,10 @@ dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere;text-align:right;white-
   dialog{margin:auto 0 0;border-radius:16px 16px 0 0;width:100vw}
 }
 @media (prefers-reduced-motion:reduce){#toast{transition:none}}
+.combo{position:relative}
+#fsl{position:absolute;z-index:4;left:0;min-width:100%;width:max-content;max-width:min(340px,92vw);max-height:46vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-top:4px;box-shadow:0 8px 24px rgba(0,0,0,.18)}
+#fsl button{display:flex;justify-content:space-between;gap:14px;width:100%;text-align:left;border:0;background:none;padding:11px 13px;min-height:44px}
+#fsl button:hover,#fsl button:focus{background:var(--soft);outline:0}
+#fsl [aria-selected=true]{font-weight:700;color:var(--brand)}
+#fsl small{color:var(--muted)}#fsl p{padding:12px 13px;margin:0}
+summary{font-weight:700;font-size:17px;cursor:pointer}details[open] summary{margin-bottom:10px}

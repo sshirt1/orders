@@ -125,12 +125,23 @@ function orderState(o) {
   const ps = packsOf(o);
   return o.flag || (ps.length && ps.every(p => p.received_at) ? 'received' : 'open');
 }
-const STATE = { open: ['', 'Open'], received: ['good', 'Received'], issue: ['bad', 'Problem'], refund: ['bad', 'Awaiting refund'], canceled: ['warn', 'Canceled'] };
+const STATE = { open: ['', 'Open'], received: ['good', 'Received'], issue: ['bad', 'Problem'], refund: ['bad', 'Awaiting refund'], canceled: ['warn', 'Refunded or canceled'] };
+const flagged = o => needs(o).length || gap(o);
+// Store box: type part of a name to narrow the list, or pick one
+const storeHit = (o, q) => !q || o.store === q || (!S.orders.some(x => x.store === q) && P.storeKey(o.store).includes(P.storeKey(q)));
+function storeList() {
+  const n = new Map(); S.orders.forEach(o => n.set(o.store, (n.get(o.store) || 0) + 1));
+  const exact = n.has(S.store), k = exact ? '' : P.storeKey(S.store), all = [...n].filter(([s]) => P.storeKey(s).includes(k)).sort((a, b) => a[0].localeCompare(b[0], 'en', { sensitivity: 'base' }));
+  if (k) all.sort((a, b) => P.storeKey(b[0]).startsWith(k) - P.storeKey(a[0]).startsWith(k));
+  return (S.store ? '<button type="button" role="option" data-store="">All stores</button>' : '') + (all.map(([s, c]) => `<button type="button" role="option" aria-selected="${s === S.store}" data-store="${esc(s)}"><span>${esc(s)}</span><small>${c}</small></button>`).join('') || '<p class="muted small">No store matches.</p>');
+}
+const storeOpen = on => { const l = $('#fsl'); if (!l) return; if (on) l.innerHTML = storeList(); l.hidden = !on; $('#fs').setAttribute('aria-expanded', on); };
+const pickStore = s => { S.store = s; S.more = 60; $('#fs').value = s; $('#fs').blur(); storeOpen(false); $('#res').innerHTML = results(); };
 function found() {
   const words = S.q.toLowerCase().replace(/[\u2018\u2019]/g, "'").split(/\s+/).filter(Boolean);
   return S.orders.filter(o => {
-    if (S.store && o.store !== S.store) return false;
-    if (S.status === 'details') { if (!needs(o).length && !gap(o)) return false; }
+    if (!storeHit(o, S.store)) return false;
+    if (S.status === 'details') { if (!flagged(o)) return false; }
     else if (S.status && orderState(o) !== S.status) return false;
     if (!words.length) return true;
     const hay = [o.store, o.order_number, o.title, o.items, o.seller, o.buyer, o.notes, o.total, full(o.purchase_date), o.purchase_date, ...(o.payments || []).map(p => p.method + ' ' + p.amount + ' ' + (p.last4 || '')), ...packsOf(o).map(p => p.tracking + ' ' + p.label)].join(' ').toLowerCase().replace(/[\u2018\u2019]/g, "'");
@@ -146,10 +157,10 @@ function results() {
   }).join('')}</div>${f.length > S.more ? '<div class="acts"><button class="btn" data-act="more">Show more</button></div>' : ''}` : '<p class="empty">No orders match.</p>');
 }
 function vAll() {
-  const list = [...new Set(S.orders.map(o => o.store))].sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
+  const n = {}; S.orders.forEach(o => { const k = orderState(o); n[k] = (n[k] || 0) + 1; }); const d = S.orders.filter(flagged).length;
   return `<div class="filters"><input type="search" id="q" placeholder="Search items, numbers, notes" aria-label="Search orders" value="${esc(S.q)}">
-    <select id="fs" aria-label="Store"><option value="">All stores</option>${list.map(s => `<option ${s === S.store ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
-    <select id="ft" aria-label="Status"><option value="">Any status</option>${Object.entries(STATE).map(([k, v]) => `<option value="${k}" ${k === S.status ? 'selected' : ''}>${v[1]}</option>`).join('')}<option value="details" ${S.status === 'details' ? 'selected' : ''}>Needs details</option></select></div><div id="res">${results()}</div>`;
+    <div class="combo"><input type="search" id="fs" placeholder="All stores" aria-label="Store" role="combobox" aria-expanded="false" aria-controls="fsl" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(S.store)}"><div id="fsl" role="listbox" aria-label="Stores" hidden></div></div>
+    <select id="ft" aria-label="Status"><option value="">Any status</option>${Object.entries(STATE).map(([k, v]) => `<option value="${k}" ${k === S.status ? 'selected' : ''}>${v[1]} (${n[k] || 0})</option>`).join('')}${d || S.status === 'details' ? `<option value="details" ${S.status === 'details' ? 'selected' : ''}>Needs details (${d})</option>` : ''}</select></div><div id="res">${results()}</div>`;
 }
 
 /* ---------- add ---------- */
@@ -216,7 +227,7 @@ function editSheet(o, id, source, why) {
   ${g || o.mismatch_note ? `<div class="note">${g ? esc(gapText(g)) : 'You explained a difference in the amounts.'}<label>What explains it?<input name="mismatch_note" placeholder="Discount the email left out" value="${esc(o.mismatch_note)}"></label></div>` : ''}
   <div id="packs">${packs.map((p, i) => packBox(p, i, packs.length)).join('')}</div><button type="button" class="btn" data-act="addpack" style="margin-bottom:14px">Add a package</button>
   <div class="two"><label>Bought by<input name="buyer" list="buyers" value="${esc(buyer)}"></label><label>Seller<input name="seller" value="${esc(o.seller)}"></label>
-  <label>Status<select name="flag"><option value="">All good</option>${['issue', 'refund', 'canceled'].map(k => `<option value="${k}" ${o.flag === k ? 'selected' : ''}>${STATE[k][1]}</option>`).join('')}</select></label><label>Refund amount<input name="refund_amount" inputmode="decimal" value="${o.refund_amount ?? ''}"></label>
+  <label>Anything wrong?<select name="flag"><option value="">All good</option>${['issue', 'refund', 'canceled'].map(k => `<option value="${k}" ${o.flag === k ? 'selected' : ''}>${STATE[k][1]}</option>`).join('')}</select></label><label>Refund amount<input name="refund_amount" inputmode="decimal" value="${o.refund_amount ?? ''}"></label>
   <label>Ships by<input type="date" name="ship_by" value="${esc(o.ship_by)}"></label><label>Return by<input type="date" name="return_by" value="${esc(o.return_by)}"></label></div>
   <label>Notes<textarea name="notes">${esc(o.notes)}</textarea></label></form>
   <datalist id="stores">${[...new Set(['Amazon', 'Walmart', 'Vinted', 'Target', ...S.orders.map(x => x.store)])].map(s => `<option>${esc(s)}`).join('')}</datalist><datalist id="buyers">${names().map(s => `<option>${esc(s)}`).join('')}</datalist>
@@ -309,8 +320,8 @@ function looseSheet(p) {
 /* ---------- more: import, people, backup ---------- */
 function vMore() {
   const owner = S.me.role === 'owner';
-  return `${vTidy()}<div class="card"><h2>Import from Reminders</h2><p class="muted small">Paste the text from your Reminders export, or choose the file. You'll see a count before anything is saved, and orders you already have are only filled in, never doubled.</p>
-    <label for="rem">Reminders text<textarea id="rem"></textarea></label><div class="acts"><button class="btn main" data-act="remcheck">Check it</button><label class="btn" style="margin:0">Choose a file<input type="file" id="remfile" accept=".txt,text/plain" hidden></label></div><div id="remout"></div></div>
+  return `${vTidy()}<details class="card"><summary>Import from Reminders</summary><p class="muted small">Paste the text from your Reminders export, or choose the file. You'll see a count before anything is saved, and orders you already have are only filled in, never doubled.</p>
+    <label for="rem">Reminders text<textarea id="rem"></textarea></label><div class="acts"><button class="btn main" data-act="remcheck">Check it</button><label class="btn" style="margin:0">Choose a file<input type="file" id="remfile" accept=".txt,text/plain" hidden></label></div><div id="remout"></div></details>
   <div class="card"><h2>People</h2>${S.members.map(m => `<p><b>${esc(m.name || 'No name')}</b>${m.user_id === S.user.id ? ' (you)' : ''}<br><span class="muted small">${esc((m.emails || []).join(', '))}</span>${owner && m.role !== 'owner' ? `<br><button class="btn bad" data-remove="${m.user_id}" style="margin-top:6px">Remove</button>` : ''}</p>`).join('')}
     <label>Your name<input id="myname" value="${esc(S.me.name)}"></label><label>Email addresses you order with <span class="hint">separated by commas</span><input id="myemails" autocapitalize="off" value="${esc((S.me.emails || []).join(', '))}"></label>
     <div class="acts"><button class="btn" data-act="saveme">Save</button>${owner ? '<button class="btn" data-act="invite">Invite someone</button>' : ''}</div><div id="inv"></div></div>
@@ -440,6 +451,7 @@ document.addEventListener('click', async e => {
     const em = $('#af [name=email]').value.trim(); if (!em) return vAuth('in', 'Type your email above first, then tap Forgot password.');
     await sb.auth.resetPasswordForEmail(em, { redirectTo: location.origin + location.pathname }); return vAuth('in', 'If that email has an account, a reset link is on its way.');
   }
+  if (d.store != null) return pickStore(d.store);
   if (d.tab) { S.tab = d.tab; S.more = 60; render(); return scrollTo(0, 0); }
   if (d.open) return viewSheet(d.open);
   if (d.pack) return looseSheet(S.packages.find(p => p.id === d.pack));
@@ -455,14 +467,23 @@ document.addEventListener('click', async e => {
   if (d.drop) return run(async () => { await must(sb.from('ord_unread').delete().eq('id', d.drop)); await refresh(); });
   if (d.remove) return run(async () => { if (!confirm('Remove this person? They will no longer see the list.')) return; await must(sb.from('ord_members').delete().eq('user_id', d.remove)); await refresh(); });
 });
-document.addEventListener('input', e => { if (e.target.id === 'q') { S.q = e.target.value; S.more = 60; $('#res').innerHTML = results(); } });
+document.addEventListener('input', e => { if (e.target.id === 'fs') { S.store = e.target.value.trim(); S.more = 60; storeOpen(true); $('#res').innerHTML = results(); }
+  if (e.target.id === 'q') { S.q = e.target.value; S.more = 60; $('#res').innerHTML = results(); } });
 document.addEventListener('change', async e => {
   const t = e.target;
-  if (t.id === 'fs') { S.store = t.value; $('#res').innerHTML = results(); }
   if (t.id === 'ft') { S.status = t.value; $('#res').innerHTML = results(); }
   if (t.id === 'shot' && t.files.length) { await readShots([...t.files]); t.value = ''; }
   if (t.id === 'remfile' && t.files[0]) { $('#rem').value = await t.files[0].text(); remCheck(); }
   if (t.id === 'pto') $('#pname').hidden = t.value !== 'alone';
+});
+document.addEventListener('focusin', e => { if (e.target.id === 'fs') { e.target.select(); storeOpen(true); } else if (!e.target.closest('.combo')) storeOpen(false); });
+document.addEventListener('pointerdown', e => { if (!e.target.closest('.combo')) storeOpen(false); });
+document.addEventListener('keydown', e => {
+  if (!e.target.closest || !e.target.closest('.combo')) return;
+  const o = $$('#fsl button'), i = o.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const n = i + (e.key === 'ArrowDown' ? 1 : -1); n < 0 ? $('#fs').focus() : o[Math.min(n, o.length - 1)] && o[Math.min(n, o.length - 1)].focus(); }
+  else if (e.key === 'Escape') { storeOpen(false); $('#fs').blur(); }
+  else if (e.key === 'Enter' && e.target.id === 'fs') { e.preventDefault(); const f = o.filter(b => b.dataset.store); if (S.store && f.length) pickStore(f[0].dataset.store); }
 });
 sheet.addEventListener('cancel', () => { S.queue = []; setTimeout(render); });
 const idle = () => !sheet.open && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) && !($('#paste') && $('#paste').value) && !($('#rem') && $('#rem').value);
