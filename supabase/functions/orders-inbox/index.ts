@@ -3,6 +3,7 @@
 // Needs two secrets: RESEND_API_KEY and RESEND_WEBHOOK_SECRET.
 // deno-lint-ignore-file no-explicit-any
 import '../../../parse.js';
+import '../../../pdftext.js';
 import { news, tell } from '../_shared/push.ts';
 (globalThis as any).ORD_TZ = 'America/Chicago';
 const P = (globalThis as any).OrderParse;
@@ -121,6 +122,18 @@ async function savePackage(H: string, buyer: string, r: any, mail: string, told:
   await db('ord_packages', 'POST', { ...P.pack({}), ...pick(a, K), ...(item ? { last_event: item } : {}), mail_id: mail, household_id: H });
   return { result: 'unmatched', detail: r.item || a.tracking || '', order_id: null };
 }
+// PDFs are opened in memory for their text and never stored here
+async function pdfs(id: string, mail: any) {
+  if (!(mail.attachments || []).some((a: any) => /pdf/i.test(a.content_type || '') || /\.pdf$/i.test(a.filename || ''))) return [];
+  const list = await fetch(`https://api.resend.com/emails/receiving/${encodeURIComponent(id)}/attachments`, { headers: { authorization: `Bearer ${env('RESEND_API_KEY').trim()}` } }); if (!list.ok) throw new Error(`Resend said ${list.status} when asked for the attachments`);
+  const out: { name: string; text: string }[] = [];
+  for (const a of ((await list.json()).data || []).filter((a: any) => /pdf/i.test(a.content_type || '') || /\.pdf$/i.test(a.filename || '')).slice(0, 5)) {
+    const name = String(a.filename || 'PDF').slice(0, 100); if (a.size > 8e6) { out.push({ name, text: '' }); continue; }
+    const f = await fetch(a.download_url); if (!f.ok) throw new Error(`The attachment could not be downloaded (${f.status})`);
+    try { out.push({ name, text: await (globalThis as any).PdfText.read(await import('npm:unpdf@3.1.1'), await f.arrayBuffer()) }); } catch (e) { console.error('PDF not readable:', String((e as Error).message)); out.push({ name, text: '' }); }
+  }
+  return out;
+}
 const keep = (H: string, reason: string, text: string, asIs = false, mail: string | null = null) => db('ord_unread', 'POST', { household_id: H, reason, mail_id: mail, body: (asIs ? text : P.scrub(text)).slice(0, 30000) });
 
 async function handle(id: string) {
@@ -138,7 +151,12 @@ async function handle(id: string) {
   const finish = (x: any) => db(`ord_mail?id=eq.${encodeURIComponent(id)}`, 'PATCH', x);
   try {
     const have = [...new Set((await db(`ord_orders?household_id=eq.${H}&select=store&order=created_at.desc&limit=1000`)).map((o: any) => o.store))] as string[];
-    const { text, reads } = understand(mail, from, have);
+    const files = await pdfs(id, mail), body = understand(mail, from, have); let { text, reads } = body;
+    if (files.length) { // the PDF is the point of the email; the message around it only counts if it holds an order itself
+      const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date(mail.created_at || Date.now()));
+      const got = files.flatMap(f => f.text ? P.readMany(`Date: ${day}\n\n${f.text}`, have).map((r: any) => ({ ...r, raw: `PDF: ${f.name}\n${f.text}` })) : [{ type: 'unknown', reason: `There was no text to read in the PDF "${f.name}". It may be a picture or scan.`, raw: `PDF: ${f.name}` }]);
+      reads = [...got, ...reads.filter((r: any) => r.type !== 'unknown')]; text = files.map(f => f.text).join('\n\n');
+    }
     if (!me) {
       const n = (await db(`ord_unread?household_id=eq.${H}&select=id&limit=200`)).length;
       const gmail = /@google\.com$/.test(addr) && /forward/i.test(subject); // its link must survive intact
