@@ -9,7 +9,7 @@ const sb = window.supabase ? window.supabase.createClient(CFG.supabaseUrl, CFG.s
 const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], mail: [], inbox: '', tab: 'board', q: '', store: '', status: 'active', price: '', sort: 'new', min: '', max: '', queue: [], more: 60, stale: false };
 let toastT; const toast = m => { const t = $('#toast'); t.textContent = m; if (t.showPopover) { try { t.hidePopover(); } catch { } t.showPopover(); } t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), Math.max(3200, m.length * 65)); }; // a popover opens on top of any sheet
 const friendly = e => !navigator.onLine ? 'You are offline. Try again when you have a connection.' : /duplicate key.*tracking/i.test(e.message) ? 'That tracking number is already saved.' : /duplicate key/i.test(e.message) ? 'That order number is already saved.' : e.message || 'Something went wrong.';
-async function must(q) { const { data, error } = await q; if (error) throw error; return data; }
+async function must(q) { if (!navigator.onLine) throw new Error('offline'); const { data, error } = await q; if (error) throw error; return data; }
 
 /* ---------- data ---------- */
 async function pull(table) {
@@ -17,8 +17,12 @@ async function pull(table) {
   for (let a = 0; ; a += 1000) { const d = await must(sb.from(table).select('*').order('created_at', { ascending: false }).order('id').range(a, a + 999)); out.push(...d); if (d.length < 1000) return out; }
 }
 const cacheKey = () => 'orders-copy-' + S.user.id;
+const savedCopy = () => { try { return JSON.parse(localStorage.getItem(cacheKey())); } catch { return null; } };
+const stamp = () => { $('#state').textContent = !S.stale ? '' : navigator.onLine ? 'Saved copy' : 'Offline copy'; badge(); };
 async function load() {
   try {
+    if (!navigator.onLine) throw new Error('offline');
+    if (!(await sb.auth.getSession()).data.session) throw new Error("Couldn't connect. Try again in a moment.");
     const members = await must(sb.from('ord_members').select('*').order('joined_at'));
     S.members = members; S.me = members.find(m => m.user_id === S.user.id) || null;
     if (!S.me) return;
@@ -27,11 +31,11 @@ async function load() {
     S.stale = false; S.at = Date.now();
     try { localStorage.setItem(cacheKey(), JSON.stringify({ me: S.me, members, orders: S.orders, packages: S.packages, unread: S.unread, mail: S.mail, inbox: S.inbox })); } catch { }
   } catch (e) {
-    let c = null; try { c = JSON.parse(localStorage.getItem(cacheKey())); } catch { }
+    const c = savedCopy();
     if (!c) throw e;
     Object.assign(S, c, { stale: true });
   }
-  $('#state').textContent = S.stale ? 'Offline copy' : ''; badge();
+  stamp();
 }
 async function refresh() { await load(); render(); }
 // The number on the app's icon: packages marked delivered plus received orders still to confirm
@@ -755,7 +759,8 @@ addEventListener('focus', () => { if (S.me && Date.now() - (S.at || 0) > 30000 &
 // While the page stays open, keep it current without anyone touching it
 setInterval(() => { if (S.me && !document.hidden && !S.busy && idle() && S.tab === 'board') refresh().then(autoTrack).catch(() => { }); }, 5 * 60000);
 if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => { if (e.data === 'board' && S.me) { S.tab = 'board'; refresh().catch(() => { }); } });
-addEventListener('online', () => { if (S.me && idle()) refresh().catch(() => { }); });
+// Back online: if the sign-in went stale meanwhile, reloading renews it at once instead of after the library's one-minute wait
+addEventListener('online', async () => { if (!S.me || !idle()) return; await refresh().catch(() => { }); if (S.stale && navigator.onLine && idle()) location.reload(); });
 // Pick up new versions by itself: reload when nothing is being typed, otherwise offer a button
 if ('serviceWorker' in navigator && isSecureContext) {
   const had = !!navigator.serviceWorker.controller; let done = false;
@@ -772,9 +777,16 @@ if ('serviceWorker' in navigator && isSecureContext) {
 (async () => {
   if (!sb) { $('#main').innerHTML = '<p class="empty">Couldn\'t load the app. Check your connection and reload.</p>'; return; }
   let going = null;
+  // Show the saved copy straight away, so the app opens at once and works with no connection, even if the sign-in needs renewing
+  const signedIn = () => { try { return Object.keys(localStorage).some(k => /^sb-.*-auth-token$/.test(k)); } catch { return false; } };
+  try {
+    const k = signedIn() && !/type=|code=|error/.test(location.hash + location.search) && Object.keys(localStorage).find(x => x.startsWith('orders-copy-'));
+    if (k) { S.user = { id: k.slice(12) }; const c = savedCopy(); if (c && c.me) { Object.assign(S, c, { stale: true }); render(); stamp(); } }
+  } catch { /* wait for the live copy */ }
   sb.auth.onAuthStateChange((ev, s) => {
     if (ev === 'PASSWORD_RECOVERY') { S.user = s.user; going = 'pw'; return vAuth('pw'); }
+    if (ev === 'SIGNED_OUT') { going = null; S.me = null; return vAuth('in'); }
     if (s && s.user && going !== s.user.id && going !== 'pw') { going = s.user.id; S.user = s.user; setTimeout(start); }
   });
-  const { data } = await sb.auth.getSession(); if (!data.session && !going) vAuth('in');
+  const { data } = await sb.auth.getSession(); if (!data.session && !going && !(S.me && signedIn())) { S.me = null; vAuth('in'); }
 })();
