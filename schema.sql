@@ -46,6 +46,7 @@ create table public.ord_orders (
   notes text not null default '',
   todo text[] not null default '{}',
   source text not null default 'manual',
+  completed_at date, -- set only by a person, after everything checks out
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique (id, household_id)

@@ -44,7 +44,7 @@ const needs = o => o && flaggable(o) ? o.todo || [] : [];
 const gap = o => o && !o.mismatch_note && flaggable(o) ? P.mismatch(o) : null;
 const NEED = { payment: 'how it was paid', items: 'what you bought', date: 'the purchase date', check: 'a quick check, because little could be read from it' };
 
-const O_COLS = ['store', 'order_number', 'purchase_date', 'total', 'payments', 'charges', 'mismatch_note', 'title', 'items', 'seller', 'buyer', 'ship_by', 'flag', 'refund_amount', 'return_by', 'notes', 'todo', 'source'];
+const O_COLS = ['store', 'order_number', 'purchase_date', 'total', 'payments', 'charges', 'mismatch_note', 'title', 'items', 'seller', 'buyer', 'ship_by', 'flag', 'refund_amount', 'return_by', 'notes', 'todo', 'source', 'completed_at'];
 const P_COLS = ['order_id', 'label', 'carrier', 'tracking', 'est_from', 'est_to', 'track_date', 'track_deadline', 'status', 'last_event', 'last_event_at', 'received_at'];
 const stores = not => [...new Set(S.orders.map(o => o.store))].filter(s => s !== not);
 const pick = (o, cols) => Object.fromEntries(cols.filter(k => o[k] !== undefined).map(k => [k, o[k] === '' && k !== 'title' && k !== 'items' && k !== 'notes' && k !== 'label' ? null : o[k]]));
@@ -53,6 +53,7 @@ const findSame = o => o.order_number ? S.orders.find(x => x.order_number === o.o
 const settle = (o, p) => { const d = p.est_to || p.est_from || o.purchase_date; return !p.received_at && d && P.daysBetween(d, P.today()) > 45 ? { ...p, received_at: d } : p; };
 
 async function saveNew(o, source) {
+  const sp = (o.packages || []).map(p => settle(o, p)); if (!o.completed_at && !o.flag && sp.length && sp.every(p => p.received_at && P.daysBetween(p.received_at, P.today()) > 45)) o = { ...o, completed_at: sp.map(p => p.received_at).sort().pop() };
   const row = await must(sb.from('ord_orders').insert({ ...pick(o, O_COLS), store: P.cleanStore(o.store, stores()) || 'Other', source, household_id: S.me.household_id }).select().single());
   try { await must(sb.from('ord_packages').insert((o.packages && o.packages.length ? o.packages : [P.pack({})]).map(p => ({ ...pick(settle(o, p), P_COLS), order_id: row.id, household_id: S.me.household_id })))); }
   catch (e) { await sb.from('ord_orders').delete().eq('id', row.id); throw e; }
@@ -75,6 +76,7 @@ function boardGroups() {
   for (const p of S.packages) {
     const o = orderOf(p); if (o && o.flag === 'canceled') continue;
     if (p.received_at) continue;
+    if (o && o.completed_at) continue;
     if (!o && !p.label) { put(1, 'Unmatched packages', 'Choose an order, or name it', p); continue; }
     if (o && o.flag) continue;
     const d = due(p), n = d ? P.daysBetween(T, d) : null;
@@ -91,27 +93,29 @@ function boardGroups() {
     const p = packsOf(o)[0] || { id: '', order_id: o.id };
     put(0, 'Needs attention', '', { ...p, why: o.flag === 'refund' ? 'Awaiting refund' + (o.refund_amount ? ' of ' + usd(o.refund_amount) : '') : 'Problem with this order', noGot: true }, 'alert');
   }
+  for (const o of S.orders) if (orderState(o) === 'received') put(3, 'Received', 'Is everything OK with these?', { ...packsOf(o)[0], confirm: true });
   const out = [...G.values()].sort((a, b) => a.k - b.k);
   out.forEach(g => g.list.sort((a, b) => (due(a) || '9') < (due(b) || '9') ? -1 : 1));
   return out;
 }
 function packRow(p) {
   const o = orderOf(p), d = due(p), sib = o ? packsOf(o) : [];
-  const title = (sib.length > 1 && p.label) || (o && o.title) || p.label || p.tracking || 'Package';
+  const title = (!p.confirm && sib.length > 1 && p.label) || (o && o.title) || p.label || p.tracking || 'Package';
   const tags = [];
   if (p.why) tags.push(['bad', p.why]);
   if (p.status === 'out') tags.push(['good', 'Out for delivery']);
-  else if (p.status === 'ordered' && d && !p.why) tags.push(['', 'Not shipped yet']);
-  if (p.track_deadline && p.track_date && !p.why) tags.push(['', 'by ' + day(p.track_date)]);
+  else if (p.status === 'ordered' && d && !p.why && !p.confirm) tags.push(['', 'Not shipped yet']);
+  if (p.confirm) tags.push(['', 'Received ' + day(sib.map(x => x.received_at).sort().pop())]);
+  else if (d && !p.why && p.status !== 'delivered') tags.push(['', p.track_deadline && p.track_date ? 'by ' + day(d) : 'Arrives ' + (!p.track_date && p.est_from && p.est_from !== p.est_to ? day(p.est_from) + ' – ' : '') + day(d)]);
   if (needs(o).length) tags.push(['warn', 'Needs details']);
   if (gap(o)) tags.push(['warn', 'Off by ' + usd(Math.abs(gap(o).off))]);
-  const meta = [o ? o.store : p.carrier, o && o.buyer, sib.length > 1 ? `package ${sib.findIndex(x => x.id === p.id) + 1} of ${sib.length}` : '', o && p.carrier].filter(Boolean).join(' · ');
-  const change = p.track_date && p.est_to && p.track_date !== p.est_to ? `Store said ${day(p.est_to)}` : '';
+  const meta = [o ? o.store : p.carrier, o && o.buyer, sib.length > 1 && !p.confirm ? `package ${sib.findIndex(x => x.id === p.id) + 1} of ${sib.length}` : '', o && p.carrier].filter(Boolean).join(' · ');
+  const change = !p.confirm && p.track_date && p.est_to && p.track_date !== p.est_to ? `Store said ${day(p.est_to)}` : '';
   return `<div class="row"><button class="open" data-open="${o ? o.id : ''}" data-pack="${p.id}">
     <div class="t">${esc(title)}</div><div class="m">${esc(meta)}</div>
-    ${p.last_event ? `<div class="m">${esc(p.last_event)}${p.last_event_at ? ', ' + esc(p.last_event_at) : ''}</div>` : ''}${change ? `<div class="m">${esc(change)}</div>` : ''}
+    ${p.last_event && !p.confirm ? `<div class="m">${esc(p.last_event)}${p.last_event_at ? ', ' + esc(p.last_event_at) : ''}</div>` : ''}${change ? `<div class="m">${esc(change)}</div>` : ''}
     ${tags.length ? `<div class="tags">${tags.map(t => `<span class="tag ${t[0]}">${esc(t[1])}</span>`).join('')}</div>` : ''}</button>
-    ${p.id && !p.noGot && (o || p.label) ? `<button class="btn got" data-got="${p.id}" aria-label="Mark received: ${esc(title)}">Received</button>` : ''}</div>`;
+    ${p.confirm ? `<div class="pair"><button class="btn got main" data-act="done" data-id="${o.id}" aria-label="All good: ${esc(title)}">All good</button><button class="btn got" data-act="wrong" data-id="${o.id}" aria-label="Report a problem: ${esc(title)}">Problem</button></div>` : p.id && !p.noGot && (o || p.label) ? `<button class="btn got" data-got="${p.id}" aria-label="Mark received: ${esc(title)}">Received</button>` : ''}</div>`;
 }
 function vBoard() {
   const g = boardGroups();
@@ -123,9 +127,9 @@ function vBoard() {
 /* ---------- all orders ---------- */
 function orderState(o) {
   const ps = packsOf(o);
-  return o.flag || (ps.length && ps.every(p => p.received_at) ? 'received' : 'open');
+  return o.flag || (o.completed_at ? 'done' : ps.length && ps.every(p => p.received_at) ? 'received' : 'open');
 }
-const STATE = { open: ['', 'Open'], received: ['good', 'Received'], issue: ['bad', 'Problem'], refund: ['bad', 'Awaiting refund'], canceled: ['warn', 'Refunded or canceled'] };
+const STATE = { open: ['', 'Open'], received: ['warn', 'Received, to confirm'], done: ['good', 'Completed'], issue: ['bad', 'Problem'], refund: ['bad', 'Awaiting refund'], canceled: ['warn', 'Refunded or canceled'] };
 const flagged = o => needs(o).length || gap(o);
 // Price filter. Each range runs up to, but not including, the next one.
 const BANDS = [['0.01-25', 'Under $25'], ['25-50', '$25 to $49.99'], ['50-100', '$50 to $99.99'], ['100-250', '$100 to $249.99'], ['250-', '$250 and up']];
@@ -286,12 +290,30 @@ const gapText = g => g.kind === 'charges' ? `The lines on the receipt add up to 
 function viewSheet(id) {
   const o = S.orders.find(x => x.id === id); if (!o) return;
   const g = gap(o), todo = needs(o).map(k => NEED[k]).filter(Boolean), dl = (k, v) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '';
-  openSheet(o.title || o.store + ' order', `${todo.length ? `<div class="note">Still needs ${esc(todo.join(' and '))}. Tap Edit to add it.</div>` : ''}
+  const st = orderState(o), B = (act, label, main) => `<button class="btn ${main ? 'main' : ''}" data-act="${act}" data-id="${o.id}">${label}</button>`;
+  const step = { open: B('wrong', "Something's wrong"), received: '<p>You have this. Is everything OK with it?</p>' + B('done', 'All good, complete it', 1) + B('wrong', "Something's wrong"), issue: B('done', 'Resolved, complete it', 1) + B('wrong', 'Update'), refund: B('refunded', 'Refund received', 1) + B('done', 'Resolved, complete it') + B('wrong', 'Update'), done: B('reopen', 'Reopen'), canceled: B('reopen', 'Reopen') }[st];
+  openSheet(o.title || o.store + ' order', `<div class="step"><span class="tag ${STATE[st][0]}">${STATE[st][1]}${st === 'done' ? ' ' + full(o.completed_at) : ''}</span><div class="acts">${step}</div></div>${todo.length ? `<div class="note">Still needs ${esc(todo.join(' and '))}. Tap Edit to add it.</div>` : ''}
     ${g ? `<div class="note">${esc(gapText(g))}<label>What explains it?<input id="gapnote" placeholder="Discount the email left out"></label><div class="acts" style="margin-bottom:0"><button class="btn" data-act="cleargap" data-id="${o.id}">Clear warning</button></div></div>` : ''}
-    <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', o.total == null ? 'No price recorded' : Number(o.total) === 0 ? 'Free' : usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${o.flag ? dl('Status', STATE[o.flag][1]) : ''}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>
+    <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', o.total == null ? 'No price recorded' : Number(o.total) === 0 ? 'Free' : usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>
     ${packsOf(o).map((p, i, a) => `<fieldset><legend>${esc(a.length > 1 ? p.label || 'Package ' + (i + 1) : 'Delivery')}</legend><dl>${dl('Status', p.received_at ? 'Received ' + full(p.received_at) : { ordered: 'Not shipped yet', shipped: 'On the way', out: 'Out for delivery', delivered: 'Delivered' }[p.status])}${dl("Store's estimate", p.est_to ? (p.est_from && p.est_from !== p.est_to ? day(p.est_from) + ' – ' : '') + day(p.est_to) : '')}${dl('Tracking says', p.track_date ? (p.track_deadline ? 'by ' : '') + day(p.track_date) : '')}${dl('Latest', [p.last_event, p.last_event_at].filter(Boolean).join(', '))}${dl('Tracking', p.tracking ? [p.carrier, p.tracking].filter(Boolean).join(' ') : '')}</dl>
       <div class="acts">${p.received_at ? `<button class="btn" data-ungot="${p.id}">Not received</button>` : `<button class="btn main" data-got="${p.id}">Received</button>`}${p.tracking ? `<a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a>` : ''}</div></fieldset>`).join('')}`,
     `<button class="btn bad" data-act="delorder" data-id="${o.id}">Delete</button><button class="btn main" data-act="edit" data-id="${o.id}">Edit</button>`);
+}
+function wrongSheet(o) {
+  openSheet("What's wrong?", `<p><b>${esc(o.title || o.store + ' order')}</b></p><form id="wf"><label>Status<select name="flag"><option value="issue">Problem to sort out</option><option value="refund" ${o.flag === 'refund' ? 'selected' : ''}>Awaiting refund</option><option value="canceled">Refunded or canceled</option></select></label>
+    <label>Refund amount <span class="hint">if any</span><input name="amt" inputmode="decimal" value="${o.refund_amount ?? ''}"></label><label>Add a note<textarea name="note" placeholder="Missing one item, emailed the seller"></textarea></label></form><p class="small muted">It stays under Needs attention until you mark it resolved.</p>`,
+    `<button class="btn" data-act="back">Cancel</button><button class="btn main" data-act="save">Save</button>`);
+  S.onSave = async () => {
+    const f = $('#wf').elements, flag = f.flag.value, t = f.note.value.trim();
+    await must(sb.from('ord_orders').update({ flag, refund_amount: amount(f.amt.value), completed_at: flag === 'canceled' ? P.today() : null, notes: [o.notes, t && `${day(P.today(), { month: 'numeric', day: 'numeric', year: '2-digit' })}: ${t}`].filter(Boolean).join('\n') }).eq('id', o.id));
+    closeSheet(); await refresh(); toast('Saved');
+  };
+}
+async function setOrder(id, ch, msg) {
+  await must(sb.from('ord_orders').update(ch).eq('id', id));
+  const left = S.packages.filter(p => p.order_id === id && !p.received_at);
+  if (ch.completed_at && left.length && ch.flag !== 'canceled') await must(sb.from('ord_packages').update({ received_at: P.today() }).in('id', left.map(p => p.id)));
+  await refresh(); if (sheet.open) viewSheet(id); toast(msg);
 }
 function mergeSheet(old, add) {
   openSheet('You already have this order', `<p><b>${esc(old.title)}</b><br><span class="muted">${esc([old.store, old.order_number].join(' · '))}</span></p><p>This will only fill in details that are missing. Anything you've already entered stays as it is.</p>`,
@@ -407,7 +429,7 @@ async function remImport(btn) {
   for (let i = 0; i < fresh.length; i += 100) {
     const part = fresh.slice(i, i + 100).map(o => ({ ...o, id: crypto.randomUUID() }));
     try {
-      await must(sb.from('ord_orders').insert(part.map(o => ({ ...pick(o, O_COLS), id: o.id, source: 'reminders', household_id: H }))));
+      await must(sb.from('ord_orders').insert(part.map(o => ({ ...pick(o, O_COLS), completed_at: !o.flag && o.packages.every(p => settle(o, p).received_at) ? settle(o, o.packages[0]).received_at : null, id: o.id, source: 'reminders', household_id: H }))));
       try { await must(sb.from('ord_packages').insert(part.flatMap(o => o.packages.map(p => ({ ...pick(settle(o, p), P_COLS), order_id: o.id, household_id: H }))))); }
       catch (e) { await must(sb.from('ord_orders').delete().in('id', part.map(o => o.id))); throw e; }
       n += part.length;
@@ -462,6 +484,8 @@ const ACT = {
   cleargap: async b => { const v = $('#gapnote').value.trim(); if (!v) { $('#gapnote').focus(); return toast('Add a short reason first.'); } await must(sb.from('ord_orders').update({ mismatch_note: v }).eq('id', b.dataset.id)); await refresh(); viewSheet(b.dataset.id); },
   delorder: async b => { if (!confirm('Delete this order and its packages? This cannot be undone.')) return; await must(sb.from('ord_orders').delete().eq('id', b.dataset.id)); closeSheet(); await refresh(); toast('Deleted'); },
   delpack: async b => { if (!confirm('Delete this package? This cannot be undone.')) return; await must(sb.from('ord_packages').delete().eq('id', b.dataset.id)); closeSheet(); await refresh(); toast('Deleted'); },
+  done: b => setOrder(b.dataset.id, { completed_at: P.today(), flag: null }, 'Completed'), refunded: b => setOrder(b.dataset.id, { completed_at: P.today(), flag: 'canceled' }, 'Marked refunded'),
+  reopen: b => setOrder(b.dataset.id, { completed_at: null, flag: null }, 'Reopened'), wrong: b => wrongSheet(S.orders.find(o => o.id === b.dataset.id)),
   tidy: b => tidyRun(b), remcheck: remCheck, remgo: b => remImport(b),
   saveme: async () => { await must(sb.from('ord_members').update({ name: $('#myname').value.trim(), emails: $('#myemails').value.toLowerCase().split(/[,\s]+/).filter(x => x.includes('@')) }).eq('user_id', S.user.id)); await refresh(); toast('Saved'); },
   invite: async () => { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', c = [...crypto.getRandomValues(new Uint32Array(10))].map(n => a[n % a.length]).join(''); await must(sb.from('ord_invites').insert({ code: c, household_id: S.me.household_id })); $('#inv').innerHTML = `<div class="note info">Invite code: <b>${c}</b><br>Works once, for 7 days. They open this site, create an account, then enter it.</div>`; },
@@ -483,8 +507,8 @@ document.addEventListener('click', async e => {
   if (d.act && ACT[d.act]) { if (b.tagName === 'A') e.preventDefault(); return run(() => ACT[d.act](b)); }
   if (d.got || d.ungot) return run(async () => {
     const id = d.got || d.ungot, p = S.packages.find(x => x.id === id);
-    await must(sb.from('ord_packages').update({ received_at: d.got ? P.today() : null }).eq('id', id)); await refresh();
-    if (sheet.open && p.order_id) viewSheet(p.order_id); toast(d.got ? 'Marked received' : 'Moved back to open');
+    await must(sb.from('ord_packages').update({ received_at: d.got ? P.today() : null }).eq('id', id)); if (d.ungot && p.order_id) await must(sb.from('ord_orders').update({ completed_at: null }).eq('id', p.order_id)); await refresh();
+    if (sheet.open && p.order_id) viewSheet(p.order_id); const o2 = orderOf(p); toast(d.ungot ? 'Moved back to open' : o2 && orderState(o2) === 'received' ? 'Received. Confirm it under Received.' : 'Marked received');
   });
   if (d.copy) { const u = S.unread.find(x => x.id === d.copy); return copy(`ORDERS APP: couldn't read this\nReason: ${u.reason}\nSaved: ${u.created_at}\n---\n${u.body}`); }
   if (d.again) return run(async () => { const u = S.unread.find(x => x.id === d.again), r = P.read(u.body); if (r.type === 'unknown') return toast("Still can't read this one."); await must(sb.from('ord_unread').delete().eq('id', u.id)); await load(); S.queue = [{ ...r, raw: u.body }]; next(); });

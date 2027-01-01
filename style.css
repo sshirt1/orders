@@ -98,3 +98,5 @@ summary{font-weight:700;font-size:17px;cursor:pointer}details[open] summary{marg
 .range{display:flex;align-items:center;gap:8px}.range input{flex:1}
 @media (min-width:641px){.range{grid-column:3/-1}}
 #newver{display:block;width:100%;border:0;background:var(--brand);color:var(--on-brand);font-weight:600;padding:11px}
+.pair{display:flex;flex-direction:column;gap:6px;flex:none}
+.step{margin-bottom:14px}.step p{margin:10px 0 0;width:100%}.step .acts p{margin:0}
