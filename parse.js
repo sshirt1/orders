@@ -134,8 +134,8 @@
       else if (is(/(?:^|\s)(?:payment\s+)?total$/i) && !is(/sub\s*total$/i)) { if (grand == null) grand = v; }
       else {
         const item = is(/items?\s*(?:\(s\))?\s*sub\s*tota\w$|sub\s*total$/i); if (item) sub = v;
-        const clean = k.replace(/^.*\$\s?[\d,.]+ balance applied\s+|^.*\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\s+|^.*\bUnited States\s+|^.*\b(?:ending in|[•*.]{2,})\s*\d{4}\s+/, '').trim();
-        if (v) r.charges.push({ label: item ? 'Items' : is(/free\s+shipping$/i) ? 'Free Shipping' : is(/shipping(?:\s*(?:&|and|8)?\s*handling)?$/i) ? 'Shipping' : is(/tax(?:\s*to be collected)?$/i) ? 'Sales tax' : clean || 'Other', amount: v });
+        const clean = k.replace(/^.*\$\s?[\d,.]+ balance applied\s+|^.*\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\s+|^.*\bUnited States\s+|^\d{1,6}\s+(?:[A-Z0-9.'-]+\s+){1,5}?(?:AVE|AVENUE|ST|STREET|RD|ROAD|DR|DRIVE|LN|LANE|CT|COURT|BLVD|WAY|PL|PLACE|TER|CIR|PKWY)\b\.?\s*(?:(?:APT|UNIT|#)\s*\w+\s+)?|^.*\b(?:ending in|[•*.]{2,})\s*\d{4}\s+/, '').replace(/^.*\bUnited States\s+/, '').trim();
+        if (v) r.charges.push({ label: item ? 'Items' : is(/free\s+shipping$/i) ? 'Free Shipping' : is(/shipping(?:\s*(?:&|and|8)?\s*(?:handling)?)?$/i) ? 'Shipping' : is(/tax(?:\s*to\s*be(?:\s*collected)?)?$/i) ? 'Sales tax' : clean || 'Other', amount: v });
       }
     }
     // What the order cost: the grand total leaves out whatever a gift card paid
@@ -163,11 +163,13 @@
       let name = L[i - 1] || '', n = 1; const prev = L[i - 2] || '', glued = prev.startsWith(name) && prev.slice(name.length).match(/^\s*(\d{1,3})$/);
       if (/^\d{1,3}$/.test(name)) { n = +name; name = prev; } else if (glued) n = +glued[1]; else if (/^\d{1,3}$/.test(prev)) n = +prev;
       else if (prev !== name) { // the name was wrapped over several lines: walk back to where it starts
-        const stop = /^(?:sold by|buy it again|view your item|auto-delivered|return or replace|return window|your package|package was|grand total|get product|track package|share gift|view your subscribe|leave seller|write a product|ask product|problem with|supplied by|condition|-?\$)|\$[\d,]+\.\d\d$|^.{0,2}$/i, scrap = /^[^A-Z]{1,5}$/, all = [name]; let b = i - 2; while (b >= end && all.length < 9 && !stop.test(L[b]) && !scrap.test(L[b]) && !STATE.test(L[b])) all.unshift(L[b--]);
+        const stop = /^(?:sold by|buy it again|view your item|auto-delivered|return or replace|return window|your package|package was|grand total|get product|track package|share gift|view your subscribe|leave seller|write a product|ask product|problem with|supplied by|condition|-?\$)|\$[\d,]+\.\d\d$|^.{0,2}$/i, scrap = /^[^A-Z]{1,5}$/; let all = [name], b = i - 2; while (b >= end && all.length < 9 && !stop.test(L[b]) && !scrap.test(L[b]) && !STATE.test(L[b])) all.unshift(L[b--]);
+        all = all.map(tidy).filter(Boolean);
         if (all.length > 1 && /^(?:your )?package was|^your package/i.test(L[b] || '') && !/\.$/.test(L[b]) && /\.$/.test(all[0])) all.shift();
         name = all.join(' '); const half = name.length >> 1; if (name.slice(0, half) === name.slice(half + 1)) name = name.slice(0, half); // and said twice
       }
       let price = null; for (let j = i + 1; j < L.length && j < i + 9; j++) { if (/^sold by:/i.test(L[j]) || STATE.test(L[j])) break; if (/^-?\$/.test(L[j])) { price = money(L[j]); break; } }
+      name = tidy(name);
       const ret = L.slice(i + 1, i + 5).join(' ').match(/Eligible through ([A-Z][a-z]+ \d{1,2},? \d{4})/i), it = { n, name, price, seller: L[i].replace(/^sold by:\s*/i, '').trim(), until: ret && readDate(ret[1], ref) };
       items.push(it); if (!cur) packs.push(cur = { names: [], p: pack({}) }); cur.names.push((n > 1 ? n + 'x ' : '') + brief(name)); (cur.its = cur.its || []).push(it);
     }
@@ -188,6 +190,8 @@
     const live = packs.filter(x => !x.off); r.packages = (live.length ? live : [{ names: [], p: pack({}) }]).map((x, i) => ({ ...x.p, label: live.length > 1 ? x.names.slice(0, 2).join(', ') + (x.names.length > 2 ? ` +${x.names.length - 2} more` : '') : '' }));
     return [r];
   }
+  // Edges of a product photo get read as marks like ~\\~ or \\ (| at the start of a line. Drop marks standing alone there, and stray ones anywhere.
+  const tidy = s => s.replace(/^(?:[^\p{L}\p{N}\s]{1,4}\s+)+/u, '').replace(/(?:^|\s)[~\\|\u00ab\u00bb_=<>{}^`\u00a2\u00a9\u00ae]{1,4}(?=\s|$)/g, ' ').replace(/^[^\p{L}\p{N}("'#$]+/u, '').replace(/\s+/g, ' ').trim();
   // Amazon names are whole paragraphs: keep the part before the first comma, dash or "for"/"with"
   const brief = n => { const s = n.split(/,\s|\s[-\u2013|]\s|\s(?:with|for)\s|\s\(/)[0].trim(); return s.length > 48 ? s.slice(0, 46).replace(/\s+\S*$/, '') + '\u2026' : s; };
 

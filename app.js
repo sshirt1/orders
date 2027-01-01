@@ -330,7 +330,10 @@ async function readMailed(u) {
   openSheet('Reading the picture', '<p id="mailmsg" role="status">Getting it from the email…</p>'); const say = t => { const e = $('#mailmsg'); if (e) e.textContent = t; };
   try {
     const { data, error } = await sb.functions.invoke('orders-inbox', { body: { files: u.mail_id } }); if (error || !data.files || !data.files.length) throw new Error('none');
-    const got = (await textOf(data.files.map(f => new File([Uint8Array.from(atob(f.data), c => c.charCodeAt(0))], f.name, { type: f.type })), say)).flatMap(t => P.readMany(t, stores()));
+    // It belongs to whoever sent the email, and "Arriving Wednesday" means the Wednesday after it was sent
+    const m = S.mail.find(x => x.id === u.mail_id) || (await must(sb.from('ord_mail').select('*').eq('id', u.mail_id)))[0], who = m && S.members.find(x => (x.emails || []).some(e => e.toLowerCase() === (m.sender || '').toLowerCase())), sent = m ? new Date(m.created_at).toLocaleDateString('en-CA') : P.today();
+    const got = (await textOf(data.files.map(f => new File([Uint8Array.from(atob(f.data), c => c.charCodeAt(0))], f.name, { type: f.type })), say)).flatMap(t => P.readMany(`Date: ${sent}\n${t}`, stores()));
+    if (who) for (const r of got) for (const o of r.orders || []) o.buyer = who.name;
     if (!sheet.open) return;
     u.body = P.scrub('Read from a picture:\n' + got.map(r => r.raw).join('\n')).slice(0, 30000); await must(sb.from('ord_unread').update({ body: u.body }).eq('id', u.id)); // kept with the report until the order is saved
     if (!got.some(r => r.type !== 'unknown')) { say("I could read the picture, but couldn't tell what the order was. Its text is saved with the report, so you can copy that to Claude."); return load(); }
