@@ -115,7 +115,8 @@
   // Amazon's "Order Details" page, copied from the browser or emailed
   const isAmazonPage = t => /Order\s*Summary/i.test(t) && /Sold by:/i.test(t) && /Order\s*(?:placed|date)/i.test(t) && /\b(?:\d{3}|D\d{2})-\d{7}-\d{7}\b/.test(t);
   function amazonPage(t, ref) {
-    const L = linesOf(t), num = t.match(/Order\s*(?:#|number)\s*:?\s*((?:\d{3}|D\d{2})-\d{7}-\d{7})\b/i) || t.match(/\b((?:\d{3}|D\d{2})-\d{7}-\d{7})\b/), pd = t.match(/Order\s*(?:placed|date):?\s*([A-Z][a-z]+\.? \d{1,2},? \d{4})/i);
+    const BTN = /\s+(?:Get product support|Track package|Return or replace items|Share gift receipt|View your Subscribe & Save|Leave seller feedback|Write a product review|Buy it again|View your item|Ask Product Question|Problem with order)$/i;
+    const L = linesOf(t.split('\n').map(l => { const c = l.split(/\t+/); return c.length > 1 ? c.filter((x, i) => !i || !BTN.test(' ' + x.trim())).join('\n') : l; }).join('\n')).map(l => /^(?:Return or replace items: )/i.test(l) ? l : l.replace(BTN, '')), num = t.match(/Order\s*(?:#|number)\s*:?\s*((?:\d{3}|D\d{2})-\d{7}-\d{7})\b/i) || t.match(/\b((?:\d{3}|D\d{2})-\d{7}-\d{7})\b/), pd = t.match(/Order\s*(?:placed|date):?\s*([A-Z][a-z]+\.? \d{1,2},? \d{4})/i);
     const r = base('Amazon', num[1], pd ? readDate(pd[1], ref) : null), near = r.purchase_date || ref;
     // Order Summary: a label, then its amount on the same line or the next
     const from = L.findIndex(l => /^Order\s*Summary\b/i.test(l)); let before = null, grand = null, gift = 0, sub = null, back = null, end = from + 1;
@@ -133,7 +134,7 @@
     }
     // What the order cost: the grand total leaves out whatever a gift card paid
     if (grand != null) r.total = (cents(grand) + cents(gift)) / 100;
-    const pay = L.slice(Math.max(0, L.findIndex(l => /^payment methods?/i.test(l))), from > 0 ? from : undefined), card = pay.map(l => l.match(/^([A-Z][A-Za-z .]+?)\s*(?:[•*.]{2,}|ending in)\s*(\d{4})\b/)).filter(Boolean);
+    const pay = L.slice(Math.max(0, L.findIndex(l => /^payment methods?/i.test(l))), end), card = pay.map(l => l.match(/^([A-Z][A-Za-z .]+?)\s*(?:[•*.]{2,}|ending in)\s*(\d{4})\b/) || l.match(/\b(Visa|Mastercard|American Express|Amex|Discover|Prime Visa)\b\D{0,16}(\d{4})$/i)).filter(Boolean);
     if (gift) r.payments.push({ method: 'Gift card', amount: gift });
     if (grand > 0) r.payments.push(Object.assign({ method: card[0] ? card[0][1].trim() : 'Card', amount: grand }, card[0] ? { last4: card[0][2] } : {}));
     if (card.length > 1 && grand > 0) r.todo.push('payment'); // the page doesn't say how two cards were split
@@ -153,9 +154,20 @@
       if (!/^sold by:/i.test(L[i])) continue;
       let name = L[i - 1] || '', n = 1; const prev = L[i - 2] || '', glued = prev.startsWith(name) && prev.slice(name.length).match(/^\s*(\d{1,3})$/);
       if (/^\d{1,3}$/.test(name)) { n = +name; name = prev; } else if (glued) n = +glued[1]; else if (/^\d{1,3}$/.test(prev)) n = +prev;
+      else if (prev !== name) { // the name was wrapped over several lines: walk back to where it starts
+        const stop = /^(?:sold by|buy it again|view your item|auto-delivered|return or replace|return window|your package|package was|grand total|get product|track package|share gift|view your subscribe|leave seller|write a product|ask product|problem with|supplied by|condition|-?\$)|\$[\d,]+\.\d\d$|^.{0,2}$/i, scrap = /^[^A-Z]{1,5}$/, all = [name]; let b = i - 2; while (b >= end && all.length < 9 && !stop.test(L[b]) && !scrap.test(L[b]) && !STATE.test(L[b])) all.unshift(L[b--]);
+        if (all.length > 1 && /^(?:your )?package was|^your package/i.test(L[b] || '') && !/\.$/.test(L[b]) && /\.$/.test(all[0])) all.shift();
+        name = all.join(' '); const half = name.length >> 1; if (name.slice(0, half) === name.slice(half + 1)) name = name.slice(0, half); // and said twice
+      }
       let price = null; for (let j = i + 1; j < L.length && j < i + 9; j++) { if (/^sold by:/i.test(L[j]) || STATE.test(L[j])) break; if (/^-?\$/.test(L[j])) { price = money(L[j]); break; } }
       const ret = L.slice(i + 1, i + 5).join(' ').match(/Eligible through ([A-Z][a-z]+ \d{1,2},? \d{4})/i), it = { n, name, price, seller: L[i].replace(/^sold by:\s*/i, '').trim(), until: ret && readDate(ret[1], ref) };
-      items.push(it); if (!cur) packs.push(cur = { names: [], p: pack({}) }); cur.names.push((n > 1 ? n + 'x ' : '') + brief(name));
+      items.push(it); if (!cur) packs.push(cur = { names: [], p: pack({}) }); cur.names.push((n > 1 ? n + 'x ' : '') + brief(name)); (cur.its = cur.its || []).push(it);
+    }
+    // Pictures often lose the little quantity badge. If exactly one set of quantities gives Amazon's subtotal, use it and ask for a check.
+    const adds = () => items.reduce((a, x) => a + x.n * cents(x.price), 0); let worked = false;
+    if (sub != null && items.length && items.length < 9 && items.every(x => x.price > 0) && adds() < cents(sub)) {
+      const fits = []; const go = (i, left, extra) => { if (fits.length > 1) return; if (!left) { fits.push(extra); return; } if (i >= items.length) return; for (let k = 0, p = cents(items[i].price); k * p <= left && k < 12; k++) go(i + 1, left - k * p, [...extra, k]); };
+      go(0, cents(sub) - adds(), []); if (fits.length === 1) { fits[0].forEach((k, i) => { items[i].n += k; }); worked = true; packs.forEach(p => { if (p.its) p.names = p.its.map(x => (x.n > 1 ? x.n + 'x ' : '') + brief(x.name)); }); }
     }
     r.items = items.map(x => (x.n > 1 ? x.n + 'x ' : '') + x.name + (x.price != null ? ` ($${x.price.toFixed(2)}${x.n > 1 ? ' each' : ''})` : '')).join('\n');
     r.title = items.slice(0, 2).map(x => (x.n > 1 ? x.n + 'x ' : '') + brief(x.name)).join(', ') + (items.length > 2 ? ` +${items.length - 2} more` : '') || 'Amazon order';
@@ -163,7 +175,7 @@
     r.return_by = items.map(x => x.until).filter(Boolean).sort()[0] || null;
     const notes = []; if (back) notes.push(`Amazon shows a refund of $${back.toFixed(2)}.`); packs.filter(x => x.off).forEach(x => notes.push(`${x.head}${x.names.length ? ': ' + x.names.join(', ') : ''}.`)); r.notes = notes.join('\n');
     // If the items don't add up to the subtotal, something was misread: say so instead of guessing
-    if (!items.length) r.todo.push('items'); else if (sub != null && items.reduce((a, x) => a + x.n * cents(x.price), 0) !== cents(sub)) r.todo.push('check');
+    if (!items.length) r.todo.push('items'); else if (sub != null && adds() !== cents(sub)) r.todo.push('check'); else if (worked) r.todo.push('qty');
     if (grand == null) r.todo.push('payment');
     const live = packs.filter(x => !x.off); r.packages = (live.length ? live : [{ names: [], p: pack({}) }]).map((x, i) => ({ ...x.p, label: live.length > 1 ? x.names.slice(0, 2).join(', ') + (x.names.length > 2 ? ` +${x.names.length - 2} more` : '') : '' }));
     return [r];

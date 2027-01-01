@@ -122,15 +122,20 @@ async function savePackage(H: string, buyer: string, r: any, mail: string, told:
   await db('ord_packages', 'POST', { ...P.pack({}), ...pick(a, K), ...(item ? { last_event: item } : {}), mail_id: mail, household_id: H });
   return { result: 'unmatched', detail: r.item || a.tracking || '', order_id: null };
 }
-// PDFs are opened in memory for their text and never stored here
+// Attachments are opened in memory and never stored here. Small pictures are logos and signatures, so they don't count.
+const isPdf = (a: any) => /pdf/i.test(a.content_type || '') || /\.pdf$/i.test(a.filename || ''), isPic = (a: any) => /^image\/(?!gif|svg)/i.test(a.content_type || '') && (a.size || 0) > 60000;
+async function attached(id: string) {
+  const r = await fetch(`https://api.resend.com/emails/receiving/${encodeURIComponent(id)}/attachments?limit=50`, { headers: { authorization: `Bearer ${env('RESEND_API_KEY').trim()}` } });
+  if (!r.ok) throw new Error(`Resend said ${r.status} when asked for the attachments`); return ((await r.json()).data || []) as any[];
+}
+async function grab(a: any) { const f = await fetch(a.download_url); if (!f.ok) throw new Error(`The attachment could not be downloaded (${f.status})`); return await f.arrayBuffer(); }
+const PICTURE = 'Picture: this has to be read on your phone or computer. Tap Read it.';
 async function pdfs(id: string, mail: any) {
-  if (!(mail.attachments || []).some((a: any) => /pdf/i.test(a.content_type || '') || /\.pdf$/i.test(a.filename || ''))) return [];
-  const list = await fetch(`https://api.resend.com/emails/receiving/${encodeURIComponent(id)}/attachments`, { headers: { authorization: `Bearer ${env('RESEND_API_KEY').trim()}` } }); if (!list.ok) throw new Error(`Resend said ${list.status} when asked for the attachments`);
-  const out: { name: string; text: string }[] = [];
-  for (const a of ((await list.json()).data || []).filter((a: any) => /pdf/i.test(a.content_type || '') || /\.pdf$/i.test(a.filename || '')).slice(0, 5)) {
+  const out: { name: string; text: string }[] = []; if (!(mail.attachments || []).some(isPdf)) return out;
+  for (const a of (await attached(id)).filter(isPdf).slice(0, 5)) {
     const name = String(a.filename || 'PDF').slice(0, 100); if (a.size > 8e6) { out.push({ name, text: '' }); continue; }
-    const f = await fetch(a.download_url); if (!f.ok) throw new Error(`The attachment could not be downloaded (${f.status})`);
-    try { out.push({ name, text: await (globalThis as any).PdfText.read(await import('npm:unpdf@3.1.1'), await f.arrayBuffer()) }); } catch (e) { console.error('PDF not readable:', String((e as Error).message)); out.push({ name, text: '' }); }
+    const bytes = await grab(a);
+    try { const text = await (globalThis as any).PdfText.read(await import('npm:unpdf@3.1.1'), bytes); out.push({ name, text: text.replace(/\s/g, '').length > 40 ? text : '' }); } catch (e) { console.error('PDF not readable:', String((e as Error).message)); out.push({ name, text: '' }); }
   }
   return out;
 }
@@ -154,9 +159,9 @@ async function handle(id: string) {
     const files = await pdfs(id, mail), body = understand(mail, from, have); let { text, reads } = body;
     if (files.length) { // the PDF is the point of the email; the message around it only counts if it holds an order itself
       const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date(mail.created_at || Date.now()));
-      const got = files.flatMap(f => f.text ? P.readMany(`Date: ${day}\n\n${f.text}`, have).map((r: any) => ({ ...r, raw: `PDF: ${f.name}\n${f.text}` })) : [{ type: 'unknown', reason: `There was no text to read in the PDF "${f.name}". It may be a picture or scan.`, raw: `PDF: ${f.name}` }]);
+      const got = files.flatMap(f => f.text ? P.readMany(`Date: ${day}\n\n${f.text}`, have).map((r: any) => ({ ...r, raw: `PDF: ${f.name}\n${f.text}` })) : [{ type: 'unknown', reason: PICTURE, raw: `PDF: ${f.name}` }]);
       reads = [...got, ...reads.filter((r: any) => r.type !== 'unknown')]; text = files.map(f => f.text).join('\n\n');
-    }
+    } else if (reads.every((r: any) => r.type === 'unknown') && (mail.attachments || []).length && (await attached(id)).some(isPic)) reads = [{ type: 'unknown', reason: PICTURE, raw: text }];
     if (!me) {
       const n = (await db(`ord_unread?household_id=eq.${H}&select=id&limit=200`)).length;
       const gmail = /@google\.com$/.test(addr) && /forward/i.test(subject); // its link must survive intact
@@ -192,8 +197,12 @@ const cors = { 'access-control-allow-origin': 'https://orders.jamesgames.online'
 async function asked(req: Request, body: string) {
   const say = (x: unknown, status = 200) => new Response(JSON.stringify(x), { status, headers: { ...cors, 'content-type': 'application/json' } });
   try {
-    const id = JSON.parse(body).reread, r = await fetch(`${env('SUPABASE_URL')}/rest/v1/ord_mail?id=eq.${encodeURIComponent(String(id))}&select=id`, { headers: { authorization: req.headers.get('authorization')!, apikey: req.headers.get('apikey') || '' } });
+    const want = JSON.parse(body), id = want.files || want.reread, r = await fetch(`${env('SUPABASE_URL')}/rest/v1/ord_mail?id=eq.${encodeURIComponent(String(id))}&select=id`, { headers: { authorization: req.headers.get('authorization')!, apikey: req.headers.get('apikey') || '' } });
     if (!r.ok || !(await r.json()).length) return say({ error: 'Not found' }, 404);
+    if (want.files) {
+      const files = []; let room = 12e6; for (const a of (await attached(String(id))).filter((a: any) => isPdf(a) || isPic(a)).slice(0, 5)) { if ((room -= a.size || 0) < 0) break; const b = new Uint8Array(await grab(a)); let s = ''; for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode(...b.subarray(i, i + 32768)); files.push({ name: a.filename || 'picture', type: a.content_type || '', data: btoa(s) }); }
+      return say({ files });
+    }
     return say({ result: await reread(String(id)) });
   } catch (e) { console.error(String((e as Error).message || e)); return say({ error: 'Try again' }, 500); }
 }

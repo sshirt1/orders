@@ -29,8 +29,12 @@ assert.deepEqual([o.items, o.packages.map(p => [p.label, p.status, p.est_to, p.t
 // amounts on the same line, a count on its own line, and a canceled item
 o = P.read(ap('Item(s) Subtotal: $30.00\nGrand Total: $30.00\nRefund Total: $5.00', 'Out for delivery\nBlue Sock\n3\nBlue Sock\nSold by: Shop A\n$10.00\nCancelled\nRed Sock\nRed Sock\nSold by: Shop A\n$0.00')).orders[0];
 assert.deepEqual([o.total, o.items.split('\n')[0], o.packages.map(p => p.status), o.notes, o.todo], [30, '3x Blue Sock ($10.00 each)', ['out'], 'Amazon shows a refund of $5.00.\nCancelled: Red Sock.', []]);
-// a missed quantity is flagged, never guessed
-assert.deepEqual(P.read(ap('Item(s) Subtotal:\n$20.00\nGrand Total:\n$20.00', 'Delivered December 30\n' + it('Mug', 1, '10.00'))).orders[0].todo, ['check']);
+// a lost quantity is worked out only when one answer fits, and always flagged
+const lost = (sum, ...p) => { const o = P.read(ap(`Item(s) Subtotal:\n$${sum}\nGrand Total:\n$${sum}`, 'Delivered December 30\n' + p.map((c, i) => it('Mug ' + 'ABC'[i], 1, c)).join('\n'))).orders[0]; return [o.items.split('\n').map(x => x.match(/^(\d+)x/)?.[1] || '1').join(), o.todo.join(), o.packages[0].label]; };
+assert.deepEqual([lost('20.00', '10.00'), lost('29.00', '10.00', '7.00'), lost('21.00', '10.00'), lost('40.00', '10.00', '10.00')], [['2', 'qty', ''], ['1', 'check', ''], ['1', 'check', ''], ['1', 'check', '']].map((x, i) => i === 1 || i === 3 ? ['1,1', 'check', ''] : x));
+// names wrapped over lines, columns side by side, and bits of a picture in between
+o = P.read('Order Details\nOrder placed December 28, 2026\nOrder # 111-1111111-2222222\nShip to\tPayment method\tOrder Summary\nSam\tVisa ending in 1111\tItem(s) Subtotal: $14.00\n12 Oak St\tGrand Total: $14.00\nDelivered December 30\nYour package was left near the front door or\nporch.\nBig Blue Lamp for Desks and\nTables, 12 in\tTrack package\nSold by: Shop A\n$9.00\nBuy it again View your item\noan\nRed Cup, Small\nSold by: Shop B\n$5.00').orders[0];
+assert.deepEqual([o.items.split('\n'), o.payments, o.todo], [['Big Blue Lamp for Desks and Tables, 12 in ($9.00)', 'Red Cup, Small ($5.00)'], [{ method: 'Visa', amount: 14, last4: '1111' }], []]);
 const mp = P.mergePacks([{ id: 'a', status: 'ordered', est_to: '2026-12-23' }, { id: 'b', status: 'ordered', est_from: '2026-12-26', est_to: '2026-12-27' }], [P.pack({ status: 'delivered', track_date: '2026-12-27' }), P.pack({ status: 'delivered', track_date: '2026-12-22' }), P.pack({ status: 'shipped' })]);
 assert.deepEqual([mp.updates.map(([id, u]) => [id, u.status, u.track_date]), mp.inserts.length], [[['b', 'delivered', '2026-12-27'], ['a', 'delivered', '2026-12-22']], 1]);
 console.log('All reader checks passed');

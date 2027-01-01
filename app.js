@@ -52,7 +52,7 @@ const needs = o => {
   return [...t];
 };
 const gap = o => o && !o.mismatch_note && flaggable(o) ? P.mismatch(o) : null;
-const NEED = { total: 'the price', number: 'the order number', payment: 'how it was paid', items: 'what you bought', date: 'the purchase date', check: 'a quick check, because little could be read from it' };
+const NEED = { total: 'the price', number: 'the order number', payment: 'how it was paid', items: 'what you bought', date: 'the purchase date', check: 'a quick check, because some of it was unclear', qty: 'a look at the quantities, which were worked out from the subtotal' };
 
 const O_COLS = ['store', 'order_number', 'purchase_date', 'total', 'payments', 'charges', 'mismatch_note', 'title', 'items', 'seller', 'buyer', 'ship_by', 'flag', 'refund_amount', 'return_by', 'notes', 'todo', 'source', 'completed_at'];
 const P_COLS = ['order_id', 'label', 'carrier', 'tracking', 'est_from', 'est_to', 'track_date', 'track_deadline', 'status', 'last_event', 'last_event_at', 'received_at'];
@@ -261,17 +261,17 @@ function vMail() {
 function vAdd() {
   return `${vMail()}<details class="card" data-fold="paste" ${folds.paste ?? true ? 'open' : ''}><summary>Paste it in</summary><p class="muted small">An order or shipping email, a tracking number, a tracking page, or an Amazon order details page (select all, copy, paste). Several emails at once is fine.</p>
     <label for="paste">Text<textarea class="big" id="paste"></textarea></label>
-    <div class="acts"><button class="btn main" data-act="read">Read it</button><label class="btn" style="margin:0">From a screenshot<input type="file" id="shot" accept="image/*" multiple hidden></label><button class="btn" data-act="blank">Type it in</button></div>
-    <p class="muted small" id="shotmsg">Screenshots are read on this device and never uploaded.</p></details>
+    <div class="acts"><button class="btn main" data-act="read">Read it</button><label class="btn" style="margin:0">Screenshot or PDF<input type="file" id="shot" accept="image/*,application/pdf,.pdf" multiple hidden></label><button class="btn" data-act="blank">Type it in</button></div>
+    <p class="muted small" id="shotmsg">Screenshots and PDFs are read on this device and never uploaded.</p></details>
   ${S.unread.length ? fold('unread', "Couldn't read", 'Copy the report to Claude to get these fixed', `<div class="list">${S.unread.map(u => `<div class="row"><div class="open"><div class="t">${esc(u.reason)}</div><div class="m">${esc(u.body.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 2).join(' ').slice(0, 130))}</div>
-    <div class="acts" style="margin-bottom:0">${/^Gmail wants/.test(u.reason) && gmailLink(u.body) ? `<a class="btn main" href="${esc(gmailLink(u.body))}" target="_blank" rel="noopener noreferrer">Open the Gmail link</a>` : ''}<button class="btn" data-copy="${u.id}">Copy report</button><button class="btn" data-again="${u.id}">Try again</button><button class="btn bad" data-drop="${u.id}">Remove</button></div></div></div>`).join('')}</div>`, { count: S.unread.length, cls: 'alert' }) : ''}`;
+    <div class="acts" style="margin-bottom:0">${/^Gmail wants/.test(u.reason) && gmailLink(u.body) ? `<a class="btn main" href="${esc(gmailLink(u.body))}" target="_blank" rel="noopener noreferrer">Open the Gmail link</a>` : ''}${/^Picture:/.test(u.reason) && u.mail_id ? `<button class="btn main" data-pic="${u.id}">Read it</button>` : ''}<button class="btn" data-copy="${u.id}">Copy report</button><button class="btn" data-again="${u.id}">Try again</button><button class="btn bad" data-drop="${u.id}">Remove</button></div></div></div>`).join('')}</div>`, { count: S.unread.length, cls: 'alert' }) : ''}`;
 }
 async function readText(text) {
   if (!text.trim()) return toast('Paste something first.');
   S.queue = P.readMany(text, stores()); $('#paste') && ($('#paste').value = ''); next();
 }
 async function next() {
-  const r = S.queue.shift(); if (!r) { closeSheet(); return refresh(); }
+  const r = S.queue.shift(); if (!r) { if (S.from && S.kept) { await sb.from('ord_unread').delete().eq('id', S.from); } S.from = null; S.kept = false; closeSheet(); return refresh(); }
   if (r.type === 'orders') {
     const [o, ...rest] = r.orders; if (rest.length) S.queue.unshift({ ...r, orders: rest });
     const old = findSame(o); return old ? mergeSheet(old, o) : editSheet(o, null, 'email');
@@ -283,16 +283,58 @@ async function next() {
   toast("Couldn't read that one. It's saved below."); S.tab = 'add'; render(); if (S.queue.length) next();
 }
 const loadScript = src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => no(new Error("Couldn't load the screenshot reader.")); document.head.append(s); });
-async function readShots(files) {
-  const msg = $('#shotmsg');
+// Pictures and PDFs. A PDF with real text is read directly; a picture of a page is read with text recognition, on this device.
+const CDN = 'https://cdn.jsdelivr.net/npm/';
+async function pdfLib() { const l = await import(CDN + 'pdfjs-dist@4.10.38/legacy/build/pdf.min.mjs'); l.GlobalWorkerOptions.workerSrc = CDN + 'pdfjs-dist@4.10.38/legacy/build/pdf.worker.min.mjs'; return { getDocumentProxy: b => l.getDocument({ data: b }).promise }; }
+// Long pages are cut into pieces, always between lines of text
+function pieces(src, w, h, max = 2200) {
+  const out = []; for (let y = 0; y < h;) {
+    let n = Math.min(max, h - y); const c = document.createElement('canvas'); c.width = w; c.height = n; const g = c.getContext('2d', { willReadFrequently: true }); g.fillStyle = '#fff'; g.fillRect(0, 0, w, n); src(g, y);
+    if (y + n < h) { const d = g.getImageData(0, n - 500, w, 500).data; let run = 0, cut = 0; for (let r = 499; r >= 0; r--) { let lo = 255, hi = 0; for (let x = 0; x < w; x += 3) { const v = d[(r * w + x) * 4 + 1]; if (v < lo) lo = v; if (v > hi) hi = v; } run = hi - lo < 14 ? run + 1 : 0; if (run === 8) { cut = n - 500 + r + 4; break; } } if (cut) { const k = document.createElement('canvas'); k.width = w; k.height = cut; k.getContext('2d').drawImage(c, 0, 0); out.push(k); y += cut; continue; } }
+    out.push(c); y += n;
+  }
+  return out;
+}
+async function pictures(f) {
+  if (!/pdf/i.test(f.type) && !/\.pdf$/i.test(f.name || '')) {
+    const b = await createImageBitmap(f).catch(() => null); if (!b || b.height <= 2400) return { pics: [f] };
+    return { pics: pieces((g, y) => g.drawImage(b, 0, -y), b.width, b.height) };
+  }
+  const bytes = new Uint8Array(await f.arrayBuffer()), lib = await pdfLib(), text = await PdfText.read(lib, bytes.slice()); if (text.replace(/\s/g, '').length > 40) return { text };
+  const doc = await lib.getDocumentProxy(bytes), pics = [];
+  for (let n = 1; n <= Math.min(doc.numPages, 8); n++) {
+    const page = await doc.getPage(n), v1 = page.getViewport({ scale: 1 }), scale = 1300 / v1.width, w = 1300, h = Math.round(v1.height * scale); let all = [];
+    for (let y = 0; y < h; y += 4000) { const c = document.createElement('canvas'), n2 = Math.min(4000, h - y); c.width = w; c.height = n2; await page.render({ canvasContext: c.getContext('2d'), viewport: page.getViewport({ scale, offsetY: -y }), background: '#fff' }).promise; all.push([y, c]); }
+    pics.push(...pieces((g, y) => { for (const [t, c] of all) if (t < y + g.canvas.height && t + c.height > y) g.drawImage(c, 0, t - y); }, w, h));
+  }
+  return { pics };
+}
+async function textOf(files, say) {
+  const out = []; let w = null;
   try {
-    msg.textContent = 'Reading… the first time takes a little longer.';
-    if (!window.Tesseract) await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
-    const w = await window.Tesseract.createWorker('eng'), got = [];
-    await w.setParameters({ tessedit_pageseg_mode: '6' });
-    for (const f of files) { const { data } = await w.recognize(f); got.push(Object.assign(P.read(data.text, stores()), { raw: data.text })); }
-    await w.terminate(); S.queue = got; msg.textContent = 'Screenshots are read on this device and never uploaded.'; next();
-  } catch (e) { msg.textContent = friendly(e); }
+    for (const f of files) {
+      say('Opening the file…'); const { text, pics } = await pictures(f); if (text) { out.push(text); continue; }
+      if (!w) { say('Getting ready to read pictures. The first time takes a little longer…'); if (!window.Tesseract) await loadScript(CDN + 'tesseract.js@5.1.1/dist/tesseract.min.js'); w = await window.Tesseract.createWorker('eng'); await w.setParameters({ tessedit_pageseg_mode: '6' }); }
+      const parts = []; for (const [i, p] of pics.entries()) { say(`Reading${pics.length > 1 ? ` part ${i + 1} of ${pics.length}` : ''}…`); parts.push((await w.recognize(p)).data.text); } out.push(parts.join('\n'));
+    }
+  } finally { if (w) await w.terminate(); }
+  return out;
+}
+async function readShots(files) {
+  const msg = $('#shotmsg'), say = t => { if (msg && msg.isConnected) msg.textContent = t; };
+  try { const got = await textOf(files, say); S.queue = got.flatMap(t => P.readMany(t, stores())); say('Screenshots and PDFs are read on this device and never uploaded.'); next(); }
+  catch { say("Couldn't read that file. Try again, or paste the text instead."); }
+}
+// A picture that came by email: fetch it from the mail service, read it here, and keep only the order
+async function readMailed(u) {
+  openSheet('Reading the picture', '<p id="mailmsg" role="status">Getting it from the email…</p>'); const say = t => { const e = $('#mailmsg'); if (e) e.textContent = t; };
+  try {
+    const { data, error } = await sb.functions.invoke('orders-inbox', { body: { files: u.mail_id } }); if (error || !data.files || !data.files.length) throw new Error('none');
+    const got = (await textOf(data.files.map(f => new File([Uint8Array.from(atob(f.data), c => c.charCodeAt(0))], f.name, { type: f.type })), say)).flatMap(t => P.readMany(t, stores()));
+    if (!sheet.open) return;
+    if (!got.some(r => r.type !== 'unknown')) { say("I could read the picture, but couldn't tell what the order was. Its text is saved with the report, so you can copy that to Claude."); await must(sb.from('ord_unread').update({ body: P.scrub('Read from a picture:\n' + got.map(r => r.raw).join('\n')).slice(0, 30000) }).eq('id', u.id)); return load(); }
+    S.from = u.id; S.queue = got.filter(r => r.type !== 'unknown'); next();
+  } catch { say("The picture couldn't be read. The email may be too old to fetch, so try sending it again."); }
 }
 
 /* ---------- sheets ---------- */
@@ -345,7 +387,7 @@ function editSheet(o, id, source, why) {
     v.total = num(f.elements.total.value); v.refund_amount = num(f.elements.refund_amount.value);
     v.payments = $$('.pay', f).map(r => ({ method: $('[name=pm]', r).value.trim() || 'Card', amount: num($('[name=pa]', r).value), last4: $('[name=p4]', r).value.trim() || undefined })).filter(x => x.amount != null);
     v.charges = o.charges || []; v.mismatch_note = f.elements.mismatch_note ? f.elements.mismatch_note.value.trim() : o.mismatch_note || null;
-    v.todo = (o.todo || []).filter(k => k === 'payment' ? !(v.payments.length && v.total != null) : k === 'items' ? v.items === (o.items || '') && v.title === (o.title || '') : k === 'date' ? !v.purchase_date : k !== 'check');
+    v.todo = (o.todo || []).filter(k => k === 'payment' ? !(v.payments.length && v.total != null) : k === 'items' ? v.items === (o.items || '') && v.title === (o.title || '') : k === 'date' ? !v.purchase_date : k !== 'check' && k !== 'qty');
     const ps = $$('.pk', f).map((r, i) => {
       const val = k => { const e = $(`[name=${k}]`, r); return e ? e.value.trim() : undefined; }, was = packs[i] || {};
       const tr = (val('tracking') || '').replace(/\s/g, '').toUpperCase(), td = val('track_date');
@@ -598,9 +640,9 @@ const ACT = {
   checkall: () => checkAll(),
   past: () => { S.status = ''; $('#ft').value = ''; $('#res').innerHTML = results(); },
   nomore: async b => { const o = S.orders.find(x => x.id === b.dataset.id); await setOrder(o.id, { todo: ['ok'] }, "OK, it won't ask again"); },
-  close: () => { S.queue = []; closeSheet(); render(); }, back: b => { closeSheet(); }, skip: () => next(),
+  close: () => { S.queue = []; S.from = null; S.kept = false; closeSheet(); render(); }, back: b => { closeSheet(); }, skip: () => next(),
   read: () => readText($('#paste').value), blank: () => { S.queue = []; editSheet(P.base('', null, P.today()), null, 'manual'); },
-  more: () => { S.more += 100; $('#res').innerHTML = results(); }, edit: b => editSheet(S.orders.find(o => o.id === b.dataset.id), b.dataset.id), save: () => S.onSave && S.onSave(),
+  more: () => { S.more += 100; $('#res').innerHTML = results(); }, edit: b => editSheet(S.orders.find(o => o.id === b.dataset.id), b.dataset.id), save: async () => { const f = S.onSave; if (!f) return; if (S.from) S.kept = true; await f(); },
   addpay: () => $('#pays').insertAdjacentHTML('beforeend', payRow({})), delpay: b => b.closest('.pay').remove(),
   addpack: () => { const n = $$('.pk').length; $('#packs').insertAdjacentHTML('beforeend', packBox(P.pack({}), n, n + 1)); },
   cleargap: async b => { const v = $('#gapnote').value.trim(); if (!v) { $('#gapnote').focus(); return toast('Add a short reason first.'); } await must(sb.from('ord_orders').update({ mismatch_note: v }).eq('id', b.dataset.id)); await refresh(); viewSheet(b.dataset.id); },
@@ -657,6 +699,7 @@ document.addEventListener('click', async e => {
     if (sheet.open && p.order_id) viewSheet(p.order_id); const o2 = orderOf(p); toast(d.ungot ? 'Moved back to open' : o2 && orderState(o2) === 'received' ? 'Received. Confirm it under Received.' : 'Marked received');
   });
   if (d.copy) { const u = S.unread.find(x => x.id === d.copy); return copy(`ORDERS APP: couldn't read this\nReason: ${u.reason}\nSaved: ${u.created_at}\n---\n${u.body}`); }
+  if (d.pic) return run(() => readMailed(S.unread.find(x => x.id === d.pic)));
   if (d.reread) return run(() => reread(d.reread));
   if (d.again) return run(async () => { const u = S.unread.find(x => x.id === d.again); if (u.mail_id) return reread(u.mail_id); const r = P.read(u.body, stores()); if (r.type === 'unknown') return toast("Still can't read this one."); await must(sb.from('ord_unread').delete().eq('id', u.id)); await load(); S.queue = [{ ...r, raw: u.body }]; next(); });
   if (d.drop) return run(async () => { await must(sb.from('ord_unread').delete().eq('id', d.drop)); await refresh(); });
