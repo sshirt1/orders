@@ -57,7 +57,7 @@ const stores = not => [...new Set(S.orders.map(o => o.store))].filter(s => s !==
 const pick = (o, cols) => Object.fromEntries(cols.filter(k => o[k] !== undefined).map(k => [k, o[k] === '' && k !== 'title' && k !== 'items' && k !== 'notes' && k !== 'label' ? null : o[k]]));
 const findSame = o => o.order_number ? S.orders.find(x => x.order_number === o.order_number && P.storeKey(x.store) === P.storeKey(o.store)) : null;
 // An order this old has almost certainly arrived, so it goes to history instead of the board
-const settle = (o, p) => { const d = p.est_to || p.est_from || o.purchase_date; return !p.received_at && d && P.daysBetween(d, P.today()) > 45 ? { ...p, received_at: d } : p; };
+const settle = (o, p) => { const d = p.est_to || p.est_from || p.track_date || o.purchase_date; return !p.received_at && d && P.daysBetween(d, P.today()) > 45 ? { ...p, received_at: d } : p; };
 
 async function saveNew(o, source) {
   const sp = (o.packages || []).map(p => settle(o, p)); if (!o.completed_at && !o.flag && sp.length && sp.every(p => p.received_at && P.daysBetween(p.received_at, P.today()) > 45)) o = { ...o, completed_at: sp.map(p => p.received_at).sort().pop() };
@@ -69,12 +69,9 @@ async function saveNew(o, source) {
 async function saveMerge(old, add) {
   const ch = P.merge(old, add);
   if (Object.keys(ch).length) await must(sb.from('ord_orders').update(ch).eq('id', old.id));
-  const mine = packsOf(old), inc = add.packages || [];
-  for (let i = 0; i < inc.length; i++) {
-    const a = inc[i], b = mine[i];
-    if (b) { const u = {}; for (const k of ['label', 'carrier', 'tracking', 'est_from', 'est_to', 'received_at']) if (!b[k] && a[k]) u[k] = a[k]; if (Object.keys(u).length) await must(sb.from('ord_packages').update(u).eq('id', b.id)); }
-    else if (!mine.every(m => m.received_at)) await must(sb.from('ord_packages').insert({ ...pick(a, P_COLS), order_id: old.id, household_id: S.me.household_id }));
-  }
+  const { updates, inserts } = P.mergePacks(packsOf(old), add.packages || []);
+  for (const [id, u] of updates) await must(sb.from('ord_packages').update(u).eq('id', id));
+  for (const a of inserts) await must(sb.from('ord_packages').insert({ ...pick(a, P_COLS), order_id: old.id, household_id: S.me.household_id }));
 }
 
 // SpeedX packages look themselves up when the app opens. The server skips any checked in the last 3 hours.
@@ -259,7 +256,7 @@ function vMail() {
     ${S.mail.length ? `<details style="margin-top:8px"><summary>Emails received</summary>${S.mail.map(m => `<p class="small"><b>${MAIL[m.result] || esc(m.result)}</b>${m.detail ? ': ' + esc(m.detail) : ''}<br><span class="muted">${esc(m.subject || 'No subject')}, ${new Date(m.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>${m.order_id ? `<br><button class="btn" data-open="${m.order_id}" style="margin-top:6px">Open order</button>` : ['unread', 'held', 'unmatched'].includes(m.result) ? `<br><button class="btn" data-reread="${esc(m.id)}" style="margin-top:6px">Read again</button>` : ''}</p>`).join('')}</details>` : ''}</details>`;
 }
 function vAdd() {
-  return `${vMail()}<details class="card" data-fold="paste" ${folds.paste ?? true ? 'open' : ''}><summary>Paste it in</summary><p class="muted small">An order email, a shipping email, a tracking number, or the text of a tracking page. Several emails at once is fine.</p>
+  return `${vMail()}<details class="card" data-fold="paste" ${folds.paste ?? true ? 'open' : ''}><summary>Paste it in</summary><p class="muted small">An order or shipping email, a tracking number, a tracking page, or an Amazon order details page (select all, copy, paste). Several emails at once is fine.</p>
     <label for="paste">Text<textarea class="big" id="paste"></textarea></label>
     <div class="acts"><button class="btn main" data-act="read">Read it</button><label class="btn" style="margin:0">From a screenshot<input type="file" id="shot" accept="image/*" multiple hidden></label><button class="btn" data-act="blank">Type it in</button></div>
     <p class="muted small" id="shotmsg">Screenshots are read on this device and never uploaded.</p></details>

@@ -53,12 +53,12 @@ function understand(mail: any, from: string, have: string[]) {
   return opts.sort((a, b) => sum(b) - sum(a))[0];
 }
 
-const O = ['store', 'order_number', 'purchase_date', 'total', 'payments', 'charges', 'title', 'items', 'seller', 'ship_by', 'notes', 'todo'];
+const O = ['store', 'order_number', 'purchase_date', 'total', 'payments', 'charges', 'title', 'items', 'seller', 'ship_by', 'return_by', 'notes', 'todo'];
 const K = ['label', 'carrier', 'tracking', 'est_from', 'est_to', 'track_date', 'track_deadline', 'status', 'last_event', 'last_event_at', 'received_at'];
 const pick = (o: any, ks: string[]) => Object.fromEntries(ks.filter(k => o[k] !== undefined).map(k => [k, o[k]]));
 const RANK: Record<string, number> = { ordered: 0, shipped: 1, out: 2, delivered: 3 };
 const OLD = 45; // an order this many days past due has arrived; it goes to history, not the board
-const settle = (o: any, p: any) => { const d = p.est_to || p.est_from || o.purchase_date; return !p.received_at && d && P.daysBetween(d, P.today()) > OLD ? { ...p, received_at: d } : p; };
+const settle = (o: any, p: any) => { const d = p.est_to || p.est_from || p.track_date || o.purchase_date; return !p.received_at && d && P.daysBetween(d, P.today()) > OLD ? { ...p, received_at: d } : p; };
 
 async function findOrder(H: string, store: string | null, number: string) {
   const list = await db(`ord_orders?household_id=eq.${H}&order_number=eq.${encodeURIComponent(number)}&select=*`);
@@ -77,12 +77,9 @@ async function saveOrder(H: string, buyer: string, o: any) {
   const old = o.order_number && await findOrder(H, o.store, o.order_number);
   if (!old) { const row = await addOrder(H, buyer, o); return { result: 'saved', detail: row.title, order_id: row.id }; }
   const ch = P.merge(old, { ...o, buyer }); if (Object.keys(ch).length) await db(`ord_orders?id=eq.${old.id}`, 'PATCH', ch);
-  const mine = await packs(H, old.id);
-  for (const [i, a] of (o.packages || []).entries()) {
-    const b = mine[i];
-    if (b) { const u: any = {}; for (const k of ['label', 'carrier', 'tracking', 'est_from', 'est_to']) if (!b[k] && a[k]) u[k] = a[k]; if (Object.keys(u).length && !b.received_at) await db(`ord_packages?id=eq.${b.id}`, 'PATCH', u); }
-    else if (!old.completed_at && !mine.every((m: any) => m.received_at)) await db('ord_packages', 'POST', { ...P.pack({}), ...pick(a, K), order_id: old.id, household_id: H });
-  }
+  const { updates, inserts } = old.completed_at ? { updates: [], inserts: [] } : P.mergePacks(await packs(H, old.id), o.packages || []);
+  for (const [id, u] of updates) await db(`ord_packages?id=eq.${id}`, 'PATCH', u);
+  for (const a of inserts) await db('ord_packages', 'POST', { ...P.pack({}), ...pick(a, K), order_id: old.id, household_id: H });
   return { result: 'updated', detail: ch.title || old.title, order_id: old.id };
 }
 function change(was: any, a: any) {

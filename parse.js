@@ -112,6 +112,80 @@
     });
   }
 
+  // Amazon's "Order Details" page, copied from the browser or emailed
+  const isAmazonPage = t => /Order\s*Summary/i.test(t) && /Sold by:/i.test(t) && /Order\s*(?:placed|date)/i.test(t) && /\b(?:\d{3}|D\d{2})-\d{7}-\d{7}\b/.test(t);
+  function amazonPage(t, ref) {
+    const L = linesOf(t), num = t.match(/Order\s*(?:#|number)\s*:?\s*((?:\d{3}|D\d{2})-\d{7}-\d{7})\b/i) || t.match(/\b((?:\d{3}|D\d{2})-\d{7}-\d{7})\b/), pd = t.match(/Order\s*(?:placed|date):?\s*([A-Z][a-z]+\.? \d{1,2},? \d{4})/i);
+    const r = base('Amazon', num[1], pd ? readDate(pd[1], ref) : null), near = r.purchase_date || ref;
+    // Order Summary: a label, then its amount on the same line or the next
+    const from = L.findIndex(l => /^Order\s*Summary\b/i.test(l)); let before = null, grand = null, gift = 0, sub = null, back = null, end = from + 1;
+    for (let i = from + 1; i < L.length; i++) {
+      const same = L[i].match(/^(.+?):?\s*(-?\s*\$\s*-?[\d,]+\.\d\d)$/), next = !same && L[i + 1] && /^-?\s*\$\s*-?[\d,]+\.\d\d$/.test(L[i + 1]);
+      if (!same && !next) { if (/^(sold by|delivered|arriving|shipped)/i.test(L[i]) || (grand != null && !/:$/.test(L[i]))) break; continue; }
+      if (/^sold by|eligible through/i.test(L[i])) break;
+      const k = (same ? same[1] : L[i]).replace(/:\s*$/, '').trim(), v = money(same ? same[2] : L[i + 1]); if (next) i++; end = i + 1;
+      if (/^refund/i.test(k)) back = Math.abs(v);
+      else if (/^(grand|order) total/i.test(k)) grand = v;
+      else if (/gift card/i.test(k)) gift += Math.abs(v);
+      else if (/^total before tax/i.test(k)) before = v;
+      else if (/^(total|payment)/i.test(k)) { if (grand == null) grand = v; }
+      else { const item = /^items?(?:\(s\))? subtotal/i.test(k); if (item) sub = v; if (v) r.charges.push({ label: item ? 'Items' : /^shipping/i.test(k) ? 'Shipping' : /tax/i.test(k) ? 'Sales tax' : k, amount: v }); }
+    }
+    // What the order cost: the grand total leaves out whatever a gift card paid
+    if (grand != null) r.total = (cents(grand) + cents(gift)) / 100;
+    const pay = L.slice(Math.max(0, L.findIndex(l => /^payment methods?/i.test(l))), from > 0 ? from : undefined), card = pay.map(l => l.match(/^([A-Z][A-Za-z .]+?)\s*(?:[•*.]{2,}|ending in)\s*(\d{4})\b/)).filter(Boolean);
+    if (gift) r.payments.push({ method: 'Gift card', amount: gift });
+    if (grand > 0) r.payments.push(Object.assign({ method: card[0] ? card[0][1].trim() : 'Card', amount: grand }, card[0] ? { last4: card[0][2] } : {}));
+    if (card.length > 1 && grand > 0) r.todo.push('payment'); // the page doesn't say how two cards were split
+    // Packages and their items
+    const STATE = /^(?:(delivered|arriving|arrived|expected|now expected|now arriving|out for delivery|shipped|on the way|not yet shipped|preparing for shipment|order received|cancell?ed|refunded|return(?:ed| (?:complete|received|started))|delivery attempted|package was left)\b)(.{0,50})$/i;
+    const items = [], packs = []; let cur = null;
+    for (let i = end; i < L.length; i++) {
+      const s = L[i].match(STATE);
+      if (s && !/^sold by/i.test(L[i + 1] || '')) {
+        const w = s[1].toLowerCase(), range = readRange(L[i], /\b(?:today|tomorrow|yesterday|(?:sun|mon|tues|wednes|thurs|fri|satur)day)\b/i.test(s[2]) && !/\d/.test(s[2]) ? ref : near), yes = /yesterday/i.test(s[2]) ? addDays(ref, -1) : null;
+        cur = { off: /cancel|refund|return/.test(w), names: [], p: pack({ status: /^delivered|^package/.test(w) ? 'delivered' : /out for/.test(w) ? 'out' : /not yet|preparing|received/.test(w) ? 'ordered' : 'shipped' }), head: L[i] };
+        if (/^(arriving|expected|now)/.test(w)) { cur.p.status = /^now arriving/.test(w) ? 'out' : 'ordered'; cur.p.est_from = range[0]; cur.p.est_to = range[1]; }
+        else if (yes || range[0]) cur.p.track_date = yes || range[0];
+        if (cur.p.status === 'delivered') cur.p.last_event = 'Amazon says ' + L[i].charAt(0).toLowerCase() + L[i].slice(1);
+        packs.push(cur); continue;
+      }
+      if (!/^sold by:/i.test(L[i])) continue;
+      let name = L[i - 1] || '', n = 1; const prev = L[i - 2] || '', glued = prev.startsWith(name) && prev.slice(name.length).match(/^\s*(\d{1,3})$/);
+      if (/^\d{1,3}$/.test(name)) { n = +name; name = prev; } else if (glued) n = +glued[1]; else if (/^\d{1,3}$/.test(prev)) n = +prev;
+      let price = null; for (let j = i + 1; j < L.length && j < i + 9; j++) { if (/^sold by:/i.test(L[j]) || STATE.test(L[j])) break; if (/^-?\$/.test(L[j])) { price = money(L[j]); break; } }
+      const ret = L.slice(i + 1, i + 5).join(' ').match(/Eligible through ([A-Z][a-z]+ \d{1,2},? \d{4})/i), it = { n, name, price, seller: L[i].replace(/^sold by:\s*/i, '').trim(), until: ret && readDate(ret[1], ref) };
+      items.push(it); if (!cur) packs.push(cur = { names: [], p: pack({}) }); cur.names.push((n > 1 ? n + 'x ' : '') + brief(name));
+    }
+    r.items = items.map(x => (x.n > 1 ? x.n + 'x ' : '') + x.name + (x.price != null ? ` ($${x.price.toFixed(2)}${x.n > 1 ? ' each' : ''})` : '')).join('\n');
+    r.title = items.slice(0, 2).map(x => (x.n > 1 ? x.n + 'x ' : '') + brief(x.name)).join(', ') + (items.length > 2 ? ` +${items.length - 2} more` : '') || 'Amazon order';
+    r.seller = [...new Set(items.map(x => x.seller).filter(Boolean))].join(', ') || null;
+    r.return_by = items.map(x => x.until).filter(Boolean).sort()[0] || null;
+    const notes = []; if (back) notes.push(`Amazon shows a refund of $${back.toFixed(2)}.`); packs.filter(x => x.off).forEach(x => notes.push(`${x.head}${x.names.length ? ': ' + x.names.join(', ') : ''}.`)); r.notes = notes.join('\n');
+    // If the items don't add up to the subtotal, something was misread: say so instead of guessing
+    if (!items.length) r.todo.push('items'); else if (sub != null && items.reduce((a, x) => a + x.n * cents(x.price), 0) !== cents(sub)) r.todo.push('check');
+    if (grand == null) r.todo.push('payment');
+    const live = packs.filter(x => !x.off); r.packages = (live.length ? live : [{ names: [], p: pack({}) }]).map((x, i) => ({ ...x.p, label: live.length > 1 ? x.names.slice(0, 2).join(', ') + (x.names.length > 2 ? ` +${x.names.length - 2} more` : '') : '' }));
+    return [r];
+  }
+  // Amazon names are whole paragraphs: keep the part before the first comma, dash or "for"/"with"
+  const brief = n => { const s = n.split(/,\s|\s[-\u2013|]\s|\s(?:with|for)\s|\s\(/)[0].trim(); return s.length > 48 ? s.slice(0, 46).replace(/\s+\S*$/, '') + '\u2026' : s; };
+
+  // Line up the packages in new information with the ones already saved: same tracking number, then same day, then in order
+  function mergePacks(mine, adds) {
+    const R = { ordered: 0, shipped: 1, out: 2, delivered: 3 }, left = [...mine], updates = [], inserts = [], days = p => [p.track_date, p.est_to, p.est_from].filter(Boolean);
+    const pairs = adds.map(a => { const i = left.findIndex(b => a.tracking && b.tracking === a.tracking); return i < 0 ? [a] : [a, left.splice(i, 1)[0]]; });
+    for (const p of pairs) if (!p[1]) { const i = left.findIndex(b => days(b).some(d => days(p[0]).includes(d))); if (i >= 0) p[1] = left.splice(i, 1)[0]; }
+    for (const p of pairs) if (!p[1] && left.length) p[1] = left.shift();
+    for (const [a, b] of pairs) {
+      if (!b) { if (!mine.length || !mine.every(m => m.received_at)) inserts.push(a); continue; }
+      const u = {}; for (const k of ['label', 'carrier', 'tracking', 'est_from', 'est_to', 'received_at']) if (!b[k] && a[k]) u[k] = a[k];
+      if (!b.received_at) { if (R[a.status] > R[b.status]) u.status = a.status; if (a.track_date && a.track_date !== b.track_date) { u.track_date = a.track_date; u.track_deadline = !!a.track_deadline; } if (a.last_event && a.last_event !== b.last_event) { u.last_event = a.last_event; u.last_event_at = a.last_event_at || null; } }
+      if (Object.keys(u).length) updates.push([b.id, u]);
+    }
+    return { updates, inserts };
+  }
+
   function walmart(t, ref) {
     const num = t.match(/Order\s*(?:number|#)?:?\s*#?\s*(\d{7,9}-\d{6,9})\b/i) || t.match(/#\s*(\d{7,9}-\d{6,9})\b/);
     if (!num) return null;
@@ -315,6 +389,7 @@
     if (sc) return { type: 'package', pkg: pack({ carrier: sc, tracking: solo, status: 'shipped' }) };
     const ref = sentOn(t), from = senderOf(t), hit = STORES.find(([, re]) => re.test(from)) || STORES.find(([, re]) => re.test(t)), store = hit ? hit[0] : null;
     const day = ref || today();
+    if (isAmazonPage(t)) return { type: 'orders', orders: amazonPage(t, day), dated: true };
     const confirms = /thank(?:s| you) for your order|payment has been received|purchase receipt|grand total|order total/i.test(t);
     const usps = uspsDigest(t, day); if (usps) return usps;
     const one = uspsUpdate(t, day, from); if (one) return one;
@@ -469,7 +544,7 @@
   // Add new details to an order already saved. Never overwrites something that is already filled in.
   function merge(old, add) {
     const out = {}, todo = new Set(old.todo || []);
-    for (const k of ['purchase_date', 'seller', 'ship_by', 'buyer']) if (!old[k] && add[k]) out[k] = add[k];
+    for (const k of ['purchase_date', 'seller', 'ship_by', 'return_by', 'buyer']) if (!old[k] && add[k]) out[k] = add[k];
     const addPay = (add.payments || []).length && !(add.todo || []).includes('payment');
     if (add.total != null && (old.total == null || (todo.has('payment') && addPay))) out.total = add.total;
     if (addPay && (!(old.payments || []).length || todo.has('payment'))) { out.payments = add.payments; todo.delete('payment'); }
@@ -492,5 +567,5 @@
       .replace(/\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b/g, '[phone removed]');
   }
 
-  root.OrderParse = { read, readMany, readReminders, reminder, sortEntry, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents, sentOn, senderOf, itemMatch };
+  root.OrderParse = { read, readMany, readReminders, reminder, sortEntry, readPaid, mismatch, merge, scrub, readDate, addDays, daysBetween, today, carrierOf, trackLink, cleanStore, storeKey, pack, base, cents, sentOn, senderOf, itemMatch, mergePacks };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
