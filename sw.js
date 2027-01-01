@@ -1,5 +1,5 @@
 // Opens the app from the home screen and shows the saved copy when there is no connection.
-const CACHE = 'orders-v9';
+const CACHE = 'orders-v10';
 const LIB = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js';
 const SHELL = ['./', 'index.html', 'style.css', 'config.js', 'parse.js', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', LIB];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));

@@ -40,11 +40,11 @@ function fromHtml(h: string) {
 const fromText = (t: string) => t.replace(/\r/g, '').replace(/^(?:> ?)+/gm, '').replace(/<https?:[^>]*>|\[https?:[^\]]*\]/g, '').replace(/\[(?:image|cid): ?([^\]]*)\]/gi, '$1').replace(/\*([^*\n]+)\*/g, '$1');
 
 const score = (r: any) => r.type === 'orders' ? 10 * r.orders.length - r.orders.reduce((n: number, o: any) => n + o.todo.length, 0) + 5 : r.type === 'package' ? 8 : r.guess?.order_number ? 2 : 0;
-function understand(mail: any, from: string) {
+function understand(mail: any, from: string, have: string[]) {
   const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date(mail.created_at || Date.now()));
   const opts = [mail.html && fromHtml(mail.html), mail.text && fromText(mail.text)].filter(Boolean).map((t: string) => {
     const text = P.sentOn(t) ? t : `From: ${from}\nDate: ${day}\nSubject: ${mail.subject || ''}\n\n${t}`;
-    const all = P.readMany(text), good = all.some((r: any) => r.type !== 'unknown');
+    const all = P.readMany(text, have), good = all.some((r: any) => r.type !== 'unknown');
     return { text, reads: good ? all.filter((r: any) => r.type !== 'unknown' || (r.raw || '').length > 250) : all }; // drop scraps of an email chain
   });
   if (!opts.length) return { text: '', reads: [{ type: 'unknown', reason: 'The email was empty.' }] };
@@ -132,7 +132,8 @@ async function handle(id: string) {
   catch (e: any) { if (e.status === 409) return 'already handled'; throw e; }
   const finish = (x: any) => db(`ord_mail?id=eq.${encodeURIComponent(id)}`, 'PATCH', x);
   try {
-    const { text, reads } = understand(mail, from);
+    const have = [...new Set((await db(`ord_orders?household_id=eq.${H}&select=store&order=created_at.desc&limit=1000`)).map((o: any) => o.store))] as string[];
+    const { text, reads } = understand(mail, from, have);
     if (!me) {
       const n = (await db(`ord_unread?household_id=eq.${H}&select=id&limit=200`)).length;
       const gmail = /@google\.com$/.test(addr) && /forward/i.test(subject); // its link must survive intact

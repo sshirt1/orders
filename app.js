@@ -212,7 +212,7 @@ function vAdd() {
 }
 async function readText(text) {
   if (!text.trim()) return toast('Paste something first.');
-  S.queue = P.readMany(text); $('#paste') && ($('#paste').value = ''); next();
+  S.queue = P.readMany(text, stores()); $('#paste') && ($('#paste').value = ''); next();
 }
 async function next() {
   const r = S.queue.shift(); if (!r) { closeSheet(); return refresh(); }
@@ -234,7 +234,7 @@ async function readShots(files) {
     if (!window.Tesseract) await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
     const w = await window.Tesseract.createWorker('eng'), got = [];
     await w.setParameters({ tessedit_pageseg_mode: '6' });
-    for (const f of files) { const { data } = await w.recognize(f); got.push(Object.assign(P.read(data.text), { raw: data.text })); }
+    for (const f of files) { const { data } = await w.recognize(f); got.push(Object.assign(P.read(data.text, stores()), { raw: data.text })); }
     await w.terminate(); S.queue = got; msg.textContent = 'Screenshots are read on this device and never uploaded.'; next();
   } catch (e) { msg.textContent = friendly(e); }
 }
@@ -522,7 +522,7 @@ document.addEventListener('click', async e => {
     if (sheet.open && p.order_id) viewSheet(p.order_id); const o2 = orderOf(p); toast(d.ungot ? 'Moved back to open' : o2 && orderState(o2) === 'received' ? 'Received. Confirm it under Received.' : 'Marked received');
   });
   if (d.copy) { const u = S.unread.find(x => x.id === d.copy); return copy(`ORDERS APP: couldn't read this\nReason: ${u.reason}\nSaved: ${u.created_at}\n---\n${u.body}`); }
-  if (d.again) return run(async () => { const u = S.unread.find(x => x.id === d.again), r = P.read(u.body); if (r.type === 'unknown') return toast("Still can't read this one."); await must(sb.from('ord_unread').delete().eq('id', u.id)); await load(); S.queue = [{ ...r, raw: u.body }]; next(); });
+  if (d.again) return run(async () => { const u = S.unread.find(x => x.id === d.again), r = P.read(u.body, stores()); if (r.type === 'unknown') return toast("Still can't read this one."); await must(sb.from('ord_unread').delete().eq('id', u.id)); await load(); S.queue = [{ ...r, raw: u.body }]; next(); });
   if (d.drop) return run(async () => { await must(sb.from('ord_unread').delete().eq('id', d.drop)); await refresh(); });
   if (d.remove) return run(async () => { if (!confirm('Remove this person? They will no longer see the list.')) return; await must(sb.from('ord_members').delete().eq('user_id', d.remove)); await refresh(); });
 });

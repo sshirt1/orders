@@ -113,8 +113,9 @@
   }
 
   function walmart(t, ref) {
-    const num = t.match(/Order\s*(?:number|#)?:?\s*#?\s*(\d{7}-\d{7,9})\b/i) || t.match(/#\s*(\d{7}-\d{7,9})\b/);
+    const num = t.match(/Order\s*(?:number|#)?:?\s*#?\s*(\d{7,9}-\d{6,9})\b/i) || t.match(/#\s*(\d{7,9}-\d{6,9})\b/);
     if (!num) return null;
+    const gift = /giftcards?-email\.walmart|digital delivery|e-delivered/i.test(t);
     const od = t.match(/Order date:\s*(.+)/i), r = base('Walmart', num[1], od ? readDate(od[1], ref) : ref);
     const L = linesOf(t), end = L.findIndex(l => /^(recently viewed|explore more|shop anywhere|questions\?)/i.test(l)), B = end > 0 ? L.slice(0, end) : L;
     const totalAt = B.findIndex(l => /^order total/i.test(l)), payAt = B.findIndex(l => /^payment method/i.test(l));
@@ -125,17 +126,21 @@
       if (m) { const n = (+m[1] > 1 ? m[1] + 'x ' : '') + m[2]; names.push(n); if (cur) cur.names.push(n); }
     });
     r.items = names.join('\n'); r.title = short(names);
-    if (!names.length) { r.title = 'Walmart order'; r.todo.push('items'); }
+    if (!names.length && gift) { r.items = r.title = 'Digital gift card'; }
+    else if (!names.length) { r.title = 'Walmart order'; r.todo.push('items'); }
     const tm = t.match(/Includes all fees[^\n$]*(\$[\d,.]+)/i) || t.match(/Order total[^$]{0,120}(\$[\d,.]+)/i);
     if (tm) r.total = money(tm[1]);
     if (payAt >= 0) {
       let label = '', last4 = null;
       for (const l of B.slice(payAt + 1)) {
         const e = l.match(/ending in\s*(\d{4})/i), $ = money(l), words = l.replace(/ending in\s*\d{4}/i, '').replace(/-?\$[\d,.]+/, '').replace(/\bcard image\b|\bimage\b/ig, '').trim();
+        if (/^(walmart protects|please do not|questions)|©/i.test(l)) break;
         if (e) last4 = e[1];
-        if (words) label = /gift/i.test(words) ? 'Gift card' : words;
+        if (words) label = /gift/i.test(words) ? 'Gift card' : words.replace(/^(\w+)\s+\1$/i, '$1');
         if ($ != null) { const p = { method: label || 'Card', amount: Math.abs($) }; if (last4) p.last4 = last4; r.payments.push(p); label = ''; last4 = null; }
       }
+      // Some receipts name the card without repeating the amount
+      if (!r.payments.length && last4 && r.total != null) r.payments.push({ method: label || 'Card', amount: r.total, last4 });
     }
     if (!r.payments.length) r.todo.push('payment');
     const sv = t.match(/saved a total of\s*(\$[\d,.]+)/i); if (sv) r.notes = 'Saved ' + sv[1] + ' on this order.';
@@ -233,8 +238,26 @@
     return TYPOS[k] || [...STORES.map(x => x[0]), ...NAMES].find(n => storeKey(n) === k) || (have || []).find(n => storeKey(n) === k) || tidy;
   }
 
+  // A receipt from a store without its own reader. Needs a number and a total; what was bought is left for the person to check.
+  function receipt(t, ref, store, have) {
+    const n = [...t.matchAll(/\b(?:order|confirmation|transaction|invoice|receipt)\s*(?:number|no\.?|id|#)?\s*[:#]\s*#?\s*([A-Z0-9][A-Z0-9-]{4,})/gi)].map(m => m[1]).find(x => /\d{3}/.test(x));
+    const sums = [...t.matchAll(/^[^\n$]{0,40}\b(?:total|amount (?:paid|charged)|paid)\b[^\n$]{0,40}(\$\s?[\d,]+\.\d\d)/gim)].filter(m => !/sub-?\s?total|items? total|saved|savings/i.test(m[0]));
+    const sum = sums.find(m => /grand|order total|total (?:fee|paid|charged)|amount/i.test(m[0])) || sums[sums.length - 1];
+    if (!n || !sum) return null;
+    const subs = [...t.matchAll(/^\s*\*?Subject:\*?\s*(?:(?:fwd?|fw|re):\s*)*(.+)$/gim)].map(m => m[1].trim()), sub = subs[subs.length - 1] || '';
+    const name = ((t.match(/^\s*\*?From:\*?\s*"?([^"<\n@]{2,60}?)"?\s*</im) || t.match(/^\s*On\s.+?[AP]M,?\s+"?([^"<\n@]{2,60}?)"?\s*</im) || [])[1] || '').replace(/\b(?:orders?|customer (?:service|care|support)|no-?reply|support|team|receipts?|notifications?|\.com)\b/gi, '').trim();
+    const host = (senderOf(t).split('@')[1] || '').split('.'), dom = host.length > 1 && !/^(gmail|yahoo|outlook|hotmail|msn|icloud|aol)$/.test(host[host.length - 2]) ? host[host.length - 2] : '';
+    const known = have.filter(s => storeKey(s).length > 3), sk = storeKey(sub);
+    const s = store || known.find(x => storeKey(x) === storeKey(name) || storeKey(x) === dom) || known.filter(x => sk.includes(storeKey(x))).sort((a, b) => b.length - a.length)[0] || name || (dom && dom[0].toUpperCase() + dom.slice(1));
+    if (!s) return null;
+    const r = base(cleanStore(s, have), n, ref), tr = findTracking(t)[0], eta = [...t.matchAll(/(?:arriv(?:es|ing)|estimated delivery|expected delivery|delivery date)\b[^\n]*/gi)].map(m => readRange(m[0], ref || today())).find(x => x && x[0]);
+    r.total = money(sum[1]); r.title = sub || r.store + ' order'; r.todo = ['items', 'payment']; if (!ref) r.todo.push('date');
+    r.packages = [pack({ ...(tr || {}), ...(eta ? { est_from: eta[0], est_to: eta[1] } : {}) })];
+    return r;
+  }
+
   // Main door: returns {type:'orders'|'package'|'unknown', ...}
-  function read(raw) {
+  function read(raw, have) {
     const t = clean(raw).trim();
     if (!t) return { type: 'unknown', reason: 'Nothing was pasted.' };
     const solo = t.replace(/\s/g, '').toUpperCase(), sc = t.length < 60 && carrierOf(solo);
@@ -247,7 +270,9 @@
     const fn = { Amazon: amazon, Walmart: walmart, Vinted: vinted }[store], got = fn && fn(t, day);
     if (got && !ref && store === 'Amazon') got.forEach(o => { o.purchase_date = null; o.todo.push('date'); });
     if (got) return { type: 'orders', orders: got, dated: !!ref || store !== 'Amazon' };
-    const rem = reminder(t); if (rem && rem.order_number && rem.total != null) return { type: 'orders', orders: [rem], dated: true };
+    const mailed = from || /^\s*(?:From|Subject):/im.test(t);
+    const gen = mailed && receipt(t, ref, store, have || []); if (gen) return { type: 'orders', orders: [gen], dated: !!ref };
+    const rem = !mailed && reminder(t); if (rem && rem.order_number && rem.total != null) return { type: 'orders', orders: [rem], dated: true };
     const g = base(store || '', null, ref);
     const n = t.match(/(?:order|transaction|confirmation)\s*(?:number|no\.?|id|#)?\s*[:#]\s*#?\s*([A-Z0-9][A-Z0-9-]{4,})/i); if (n && /\d/.test(n[1])) g.order_number = n[1];
     const tot = t.match(/(?:grand|order)?\s*total(?: paid)?\s*:?\s*(\$[\d,.]+)/i); if (tot) g.total = money(tot[1]);
@@ -256,10 +281,10 @@
   }
 
   // Several emails pasted at once
-  function readMany(raw) {
+  function readMany(raw, have) {
     const t = clean(raw), at = [...t.matchAll(/^\s*(?:On .{10,160}wrote:|-{3,}\s*Forwarded message\s*-{3,}|Begin forwarded message:)\s*$/gim)].map(m => m.index);
-    if (at.length < 2) return [Object.assign(read(t), { raw: t })];
-    return at.map((a, i) => t.slice(a, at[i + 1])).map(x => Object.assign(read(x), { raw: x }));
+    if (at.length < 2) return [Object.assign(read(t, have), { raw: t })];
+    return at.map((a, i) => t.slice(a, at[i + 1])).map(x => Object.assign(read(x, have), { raw: x }));
   }
 
   /* ---------- Reminders ---------- */
