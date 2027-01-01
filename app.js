@@ -6,7 +6,7 @@ const usd = n => n == null || n === '' ? '' : (n < 0 ? '-' : '') + '$' + Math.ab
 const day = (s, o) => s ? new Date(s + 'T12:00:00').toLocaleDateString('en-US', o || { weekday: 'short', month: 'short', day: 'numeric' }) : '';
 const full = s => day(s, { month: 'short', day: 'numeric', year: 'numeric' });
 const sb = window.supabase ? window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey) : null;
-const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], tab: 'board', q: '', store: '', status: '', price: '', min: '', max: '', queue: [], more: 60, stale: false };
+const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], tab: 'board', q: '', store: '', status: '', price: '', sort: 'new', min: '', max: '', queue: [], more: 60, stale: false };
 let toastT; const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 3200); };
 const friendly = e => !navigator.onLine ? 'You are offline. Try again when you have a connection.' : /duplicate key.*tracking/i.test(e.message) ? 'That tracking number is already saved.' : /duplicate key/i.test(e.message) ? 'That order number is already saved.' : e.message || 'Something went wrong.';
 async function must(q) { const { data, error } = await q; if (error) throw error; return data; }
@@ -137,6 +137,16 @@ function priceHit(o) {
   const [a, b] = k.split('-'); return t >= Number(a) && (!b || t < Number(b));
 }
 const priceTag = o => o.total == null ? '<span class="amt none">No price</span>' : `<span class="amt">${Number(o.total) === 0 ? 'Free' : usd(o.total)}</span>`;
+// Sorting. Orders missing the thing being sorted by always go last; ties go newest first.
+const SORTS = [['new', 'Newest first'], ['old', 'Oldest first'], ['high', 'Price: high to low'], ['low', 'Price: low to high'], ['store', 'Store: A to Z'], ['item', 'Item: A to Z']];
+const text = (a, b) => a.localeCompare(b, 'en', { sensitivity: 'base', numeric: true });
+const last = (a, b, f) => a == null || a === '' ? (b == null || b === '' ? 0 : 1) : b == null || b === '' ? -1 : f(a, b);
+const newest = (a, b) => last(a.purchase_date, b.purchase_date, (x, y) => x < y ? 1 : x > y ? -1 : 0);
+const SORT = {
+  new: newest, old: (a, b) => last(a.purchase_date, b.purchase_date, (x, y) => x < y ? -1 : x > y ? 1 : 0),
+  high: (a, b) => last(a.total, b.total, (x, y) => y - x), low: (a, b) => last(a.total, b.total, (x, y) => x - y),
+  store: (a, b) => text(a.store, b.store), item: (a, b) => last(a.items && a.title, b.items && b.title, text)
+};
 // Store box: type part of a name to narrow the list, or pick one
 const storeHit = (o, q) => !q || o.store === q || (!S.orders.some(x => x.store === q) && P.storeKey(o.store).includes(P.storeKey(q)));
 function storeList() {
@@ -156,7 +166,7 @@ function found() {
     if (!words.length) return true;
     const hay = [o.store, o.order_number, o.title, o.items, o.seller, o.buyer, o.notes, o.total, full(o.purchase_date), o.purchase_date, ...(o.payments || []).map(p => p.method + ' ' + p.amount + ' ' + (p.last4 || '')), ...packsOf(o).map(p => p.tracking + ' ' + p.label)].join(' ').toLowerCase().replace(/[\u2018\u2019]/g, "'");
     return words.every(w => hay.includes(w));
-  }).sort((a, b) => (b.purchase_date || '') < (a.purchase_date || '') ? -1 : 1);
+  }).sort((a, b) => SORT[S.sort](a, b) || newest(a, b));
 }
 function results() {
   const f = found(), sum = f.reduce((a, o) => a + P.cents(o.flag === 'canceled' ? 0 : o.total), 0) / 100;
@@ -173,6 +183,7 @@ function vAll() {
     <div class="combo"><input type="search" id="fs" placeholder="All stores" aria-label="Store" role="combobox" aria-expanded="false" aria-controls="fsl" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(S.store)}"><div id="fsl" role="listbox" aria-label="Stores" hidden></div></div>
     <select id="ft" aria-label="Status"><option value="">Any status</option>${Object.entries(STATE).map(([k, v]) => `<option value="${k}" ${k === S.status ? 'selected' : ''}>${v[1]} (${n[k] || 0})</option>`).join('')}${d || S.status === 'details' ? `<option value="details" ${S.status === 'details' ? 'selected' : ''}>Needs details (${d})</option>` : ''}</select>
     <select id="fp" aria-label="Price"><option value="">Any price</option>${[...BANDS, ['custom', 'Choose a range…'], ['free', `Free (${S.orders.filter(o => o.total != null && Number(o.total) === 0).length})`], ['none', `No price (${S.orders.filter(o => o.total == null).length})`]].map(([k, v]) => `<option value="${k}" ${k === S.price ? 'selected' : ''}>${v}</option>`).join('')}</select>
+    <select id="fo" aria-label="Sort by">${SORTS.map(([k, v]) => `<option value="${k}" ${k === S.sort ? 'selected' : ''}>${v}</option>`).join('')}</select>
     <div id="range" class="range" ${S.price === 'custom' ? '' : 'hidden'}><input id="pmin" inputmode="decimal" placeholder="From $" aria-label="Lowest price" value="${esc(S.min)}"><span>to</span><input id="pmax" inputmode="decimal" placeholder="To $" aria-label="Highest price" value="${esc(S.max)}"></div></div><div id="res">${results()}</div>`;
 }
 
@@ -486,6 +497,7 @@ document.addEventListener('input', e => { if (e.target.id === 'fs') { S.store = 
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.id === 'fp') { S.price = t.value; S.more = 60; $('#range').hidden = t.value !== 'custom'; $('#res').innerHTML = results(); if (t.value === 'custom') $('#pmin').focus(); }
+  if (t.id === 'fo') { S.sort = t.value; S.more = 60; $('#res').innerHTML = results(); }
   if (t.id === 'ft') { S.status = t.value; $('#res').innerHTML = results(); }
   if (t.id === 'shot' && t.files.length) { await readShots([...t.files]); t.value = ''; }
   if (t.id === 'remfile' && t.files[0]) { $('#rem').value = await t.files[0].text(); remCheck(); }
@@ -504,7 +516,19 @@ sheet.addEventListener('cancel', () => { S.queue = []; setTimeout(render); });
 const idle = () => !sheet.open && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) && !($('#paste') && $('#paste').value) && !($('#rem') && $('#rem').value);
 addEventListener('focus', () => { if (S.me && Date.now() - (S.at || 0) > 30000 && idle()) refresh().catch(() => { }); });
 addEventListener('online', () => { if (S.me && idle()) refresh().catch(() => { }); });
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
+// Pick up new versions by itself: reload when nothing is being typed, otherwise offer a button
+if ('serviceWorker' in navigator && isSecureContext) {
+  const had = !!navigator.serviceWorker.controller; let done = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!had || done) return; done = true;
+    if (idle() && !(remGood.length)) return location.reload();
+    const b = document.createElement('button'); b.id = 'newver'; b.dataset.act = 'reload'; b.textContent = 'New version ready. Tap to reload'; $('header').append(b);
+  });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => {
+    let at = Date.now(); const look = () => { if (document.visibilityState === 'visible' && Date.now() - at > 60000) { at = Date.now(); r.update().catch(() => { }); } };
+    document.addEventListener('visibilitychange', look); setInterval(look, 300000);
+  }).catch(() => { });
+}
 (async () => {
   if (!sb) { $('#main').innerHTML = '<p class="empty">Couldn\'t load the app. Check your connection and reload.</p>'; return; }
   let going = null;

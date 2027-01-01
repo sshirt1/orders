@@ -55,7 +55,8 @@ input[type=date]{-webkit-appearance:none;appearance:none}
 textarea{min-height:92px;resize:vertical}
 textarea.big{min-height:170px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
-.filters{display:grid;grid-template-columns:2fr 1.3fr 1.2fr 1.2fr;gap:8px;margin-bottom:12px}
+.filters{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:8px;margin-bottom:12px}
+.filters>input{grid-column:1/-1}
 .filters input,.filters select{margin:0;background:var(--panel)}
 .note{padding:11px 13px;border-radius:10px;background:var(--warn-bg);color:var(--warn);margin-bottom:12px;font-size:15px}
 .note.bad{background:var(--bad-bg);color:var(--bad)}.note.info{background:var(--soft);color:var(--ink)}
@@ -82,7 +83,7 @@ dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere;text-align:right;white-
 @media (max-width:640px){
   nav{position:fixed;left:0;right:0;bottom:0;background:var(--panel);border-top:1px solid var(--line);padding:6px 8px calc(6px + env(safe-area-inset-bottom));z-index:6}
   nav button{flex:1;padding:12px 2px}
-  .filters{grid-template-columns:1fr 1fr}.filters>input,.filters .range,.filters #fp{grid-column:1/-1}
+  .filters{grid-template-columns:1fr 1fr}.filters .range{grid-column:1/-1}
   dialog{margin:auto 0 0;border-radius:16px 16px 0 0;width:100vw}
 }
 @media (prefers-reduced-motion:reduce){#toast{transition:none}}
@@ -96,3 +97,4 @@ summary{font-weight:700;font-size:17px;cursor:pointer}details[open] summary{marg
 .amt.none{color:var(--muted);font-weight:500;font-size:14px}
 .range{display:flex;align-items:center;gap:8px}.range input{flex:1}
 @media (min-width:641px){.range{grid-column:3/-1}}
+#newver{display:block;width:100%;border:0;background:var(--brand);color:var(--on-brand);font-weight:600;padding:11px}
