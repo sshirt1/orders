@@ -6,7 +6,7 @@ const usd = n => n == null || n === '' ? '' : (n < 0 ? '-' : '') + '$' + Math.ab
 const day = (s, o) => s ? new Date(s + 'T12:00:00').toLocaleDateString('en-US', o || { weekday: 'short', month: 'short', day: 'numeric' }) : '';
 const full = s => day(s, { month: 'short', day: 'numeric', year: 'numeric' });
 const sb = window.supabase ? window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey) : null;
-const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], mail: [], inbox: '', tab: 'board', q: '', store: '', status: '', price: '', sort: 'new', min: '', max: '', queue: [], more: 60, stale: false };
+const S = { user: null, me: null, members: [], orders: [], packages: [], unread: [], mail: [], inbox: '', tab: 'board', q: '', store: '', status: 'active', price: '', sort: 'new', min: '', max: '', queue: [], more: 60, stale: false };
 let toastT; const toast = m => { const t = $('#toast'); t.textContent = m; if (t.showPopover) { try { t.hidePopover(); } catch { } t.showPopover(); } t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), Math.max(3200, m.length * 65)); }; // a popover opens on top of any sheet
 const friendly = e => !navigator.onLine ? 'You are offline. Try again when you have a connection.' : /duplicate key.*tracking/i.test(e.message) ? 'That tracking number is already saved.' : /duplicate key/i.test(e.message) ? 'That order number is already saved.' : e.message || 'Something went wrong.';
 async function must(q) { const { data, error } = await q; if (error) throw error; return data; }
@@ -41,9 +41,15 @@ const due = p => p.track_date || p.est_to || p.est_from;
 // Only orders from this date on are flagged for missing details. Older ones are kept as they are.
 const FLAG_FROM = '2026-12-01';
 const flaggable = o => { const p = (o.packages || packsOf(o))[0], d = o.purchase_date || (p && (p.est_to || p.received_at)); return d ? d >= FLAG_FROM : o.source !== 'reminders'; };
-const needs = o => o && flaggable(o) ? o.todo || [] : [];
+// Key pieces: what it is, what it cost, when it was bought and the order number. "ok" means James said there is nothing to add.
+const needs = o => {
+  if (!o || !flaggable(o) || o.flag === 'canceled') return [];
+  const t = new Set(o.todo || []); if (t.has('ok')) return [];
+  if (o.total == null) t.add('total'); if (!o.purchase_date) t.add('date'); if (!o.order_number) t.add('number'); if (!(o.items || '').trim()) t.add('items');
+  return [...t];
+};
 const gap = o => o && !o.mismatch_note && flaggable(o) ? P.mismatch(o) : null;
-const NEED = { payment: 'how it was paid', items: 'what you bought', date: 'the purchase date', check: 'a quick check, because little could be read from it' };
+const NEED = { total: 'the price', number: 'the order number', payment: 'how it was paid', items: 'what you bought', date: 'the purchase date', check: 'a quick check, because little could be read from it' };
 
 const O_COLS = ['store', 'order_number', 'purchase_date', 'total', 'payments', 'charges', 'mismatch_note', 'title', 'items', 'seller', 'buyer', 'ship_by', 'flag', 'refund_amount', 'return_by', 'notes', 'todo', 'source', 'completed_at'];
 const P_COLS = ['order_id', 'label', 'carrier', 'tracking', 'est_from', 'est_to', 'track_date', 'track_deadline', 'status', 'last_event', 'last_event_at', 'received_at'];
@@ -99,8 +105,8 @@ function boardGroups() {
     if (p.status === 'delivered') put(2, 'Delivered', 'Check these off when you have them', p, 'good');
     else if (n != null && n < 0) put(0, 'Needs attention', '', { ...p, why: `Expected ${day(d)}` }, 'alert');
     else if (n == null && o && o.ship_by && p.status === 'ordered' && P.daysBetween(T, o.ship_by) < 0) put(0, 'Needs attention', '', { ...p, why: `Should have shipped by ${day(o.ship_by)}` }, 'alert');
-    else if (p.status === 'out' || n === 0) put(10, 'Today', day(T), p);
-    else if (n != null && n <= 7) put(10 + n, n === 1 ? 'Tomorrow' : `In ${n} days`, day(d), p);
+    else if (p.status === 'out' || n === 0) put(10, 'Today', day(T), p, 'today');
+    else if (n != null && n <= 7) put(10 + n, n === 1 ? 'Tomorrow' : day(d, { weekday: 'long' }), n === 1 ? day(d) : `${day(d, { month: 'short', day: 'numeric' })}, in ${n} days`, p);
     else if (n != null) put(20, 'Later', 'More than a week away', p);
     else if (p.status === 'shipped') put(21, 'On the way', 'No date yet', p);
     else put(22, 'Waiting to ship', o && o.store === 'Vinted' ? 'Add tracking when you get it' : 'No date yet', p);
@@ -109,37 +115,52 @@ function boardGroups() {
     const p = packsOf(o)[0] || { id: '', order_id: o.id };
     put(0, 'Needs attention', '', { ...p, why: o.flag === 'refund' ? 'Awaiting refund' + (o.refund_amount ? ' of ' + usd(o.refund_amount) : '') : 'Problem with this order', noGot: true }, 'alert');
   }
+  for (const o of S.orders) if (needs(o).length) put(4, 'Missing details', '', { ...(packsOf(o)[0] || { id: '', status: 'ordered' }), order_id: o.id, miss: true }, 'alert');
   for (const o of S.orders) if (orderState(o) === 'received') put(3, 'Received', 'Is everything OK with these?', { ...packsOf(o)[0], confirm: true });
   const out = [...G.values()].sort((a, b) => a.k - b.k);
+  out.forEach(g => { g.key = 'board-' + (g.k > 9 && g.k < 20 ? P.addDays(T, g.k - 10) : g.k); });
   out.forEach(g => g.list.sort((a, b) => (due(a) || '9') < (due(b) || '9') ? -1 : 1));
   return out;
 }
 // Shipped, but the email had no tracking number. Amazon and Walmart deliver much of their own, so those don't ask.
 const wantsNumber = p => { const o = orderOf(p); return !!(o && !p.tracking && !p.track_skip && !p.received_at && (p.status === 'shipped' || p.status === 'out') && !/^(Amazon|Walmart)$/.test(o.store)); };
+// Every section folds. What is open is remembered on this device.
+const folds = (() => { try { return JSON.parse(localStorage.getItem('orders-folds')) || {}; } catch { return {}; } })();
+const fold = (key, title, sub, body, { shut = false, cls = '', count = '' } = {}) => `<details class="sec ${cls}" data-fold="${esc(key)}" ${(folds[key] ?? !shut) ? 'open' : ''}><summary><span class="st">${esc(title)}</span>${sub ? `<span class="ss">${esc(sub)}</span>` : ''}${count !== '' ? `<span class="sc">${count}</span>` : ''}</summary>${body}</details>`;
+// A letter tile per store, always the same color for the same store
+const HUES = { Vinted: 184, Amazon: 32, Walmart: 214, Target: 2, eBay: 262, Etsy: 18, Walgreens: 352, Costco: 222 };
+const tile = o => { const n = o ? o.store : '', h = HUES[n] ?? [...n].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7); return `<span class="tile" style="--h:${h}" aria-hidden="true">${o ? esc((n.match(/[\p{L}\p{N}]/u) || ['?'])[0].toUpperCase()) : '?'}</span>`; };
+const STEPS = ['Not shipped yet', 'On the way', 'Out for delivery', 'Delivered'], AT = { ordered: 0, shipped: 1, out: 2, delivered: 3 };
+const track = (n, text, bad) => `<span class="trk ${bad ? 'bad' : ''}" aria-hidden="true">${[0, 1, 2, 3].map(i => `<i class="${i <= n ? 'on' : ''}"></i>`).join('')}</span><span class="trt ${bad ? 'bad' : ''}">${esc(text)}</span>`;
+const troubled = p => p.status !== 'delivered' && /fail|attempt|undeliver|unable|return to sender|exception|damaged|refused/i.test(p.last_event || '');
+const check = (attrs, label) => `<button class="chk" ${attrs} aria-label="${esc(label)}" title="${esc(label)}"></button>`;
 function packRow(p) {
-  const o = orderOf(p), d = due(p), sib = o ? packsOf(o) : [];
+  const o = orderOf(p), d = due(p), sib = o ? packsOf(o) : [], bad = troubled(p);
   const title = (!p.confirm && sib.length > 1 && p.label) || (o && o.title) || p.label || p.tracking || 'Package';
-  const tags = [];
-  if (p.why) tags.push(['bad', p.why]);
-  if (p.status === 'out') tags.push(['good', 'Out for delivery']);
-  else if (p.status === 'ordered' && d && !p.why && !p.confirm) tags.push(['', 'Not shipped yet']);
-  if (p.confirm) tags.push(['', 'Received ' + day(sib.map(x => x.received_at).sort().pop())]);
-  else if (d && !p.why && p.status !== 'delivered') tags.push(['', p.track_deadline && p.track_date ? 'by ' + day(d) : 'Arrives ' + (!p.track_date && p.est_from && p.est_from !== p.est_to ? day(p.est_from) + ' – ' : '') + day(d)]);
-  if (needs(o).length) tags.push(['warn', 'Needs details']);
-  if (gap(o)) tags.push(['warn', 'Off by ' + usd(Math.abs(gap(o).off))]);
-  const meta = [o ? o.store : p.carrier, o && o.buyer, sib.length > 1 && !p.confirm ? `package ${sib.findIndex(x => x.id === p.id) + 1} of ${sib.length}` : '', o && p.carrier].filter(Boolean).join(' · ');
-  const want = !p.confirm && wantsNumber(p);
-  const change = !p.confirm && p.track_date && p.est_to && p.track_date !== p.est_to ? `Store said ${day(p.est_to)}` : '';
-  return `<div class="row"><button class="open" data-open="${o ? o.id : ''}" data-pack="${p.id}">
-    <div class="t">${esc(title)}</div><div class="m">${esc(meta)}</div>
-    ${p.last_event && !p.confirm ? `<div class="m">${esc(p.last_event)}${p.last_event_at ? ', ' + esc(p.last_event_at) : ''}</div>` : ''}${change ? `<div class="m">${esc(change)}</div>` : ''}
-    ${tags.length ? `<div class="tags">${tags.map(t => `<span class="tag ${t[0]}">${esc(t[1])}</span>`).join('')}</div>` : ''}</button>
-    ${p.confirm ? `<div class="pair"><button class="btn got main" data-act="done" data-id="${o.id}" aria-label="All good: ${esc(title)}">All good</button><button class="btn got" data-act="wrong" data-id="${o.id}" aria-label="Report a problem: ${esc(title)}">Problem</button></div>` : p.id && !p.noGot && (o || p.label) ? `<button class="btn got" data-got="${p.id}" aria-label="Mark received: ${esc(title)}">Received</button>` : ''}${want ? `<div class="want"><span>No tracking number yet</span><button class="btn" data-number="${o.id}">Add number</button><button class="btn" data-skip="${p.id}">Ignore</button></div>` : ''}</div>`;
+  const meta = [o ? o.store : p.carrier, S.members.length > 1 && o && o.buyer, sib.length > 1 && !p.confirm ? `package ${sib.findIndex(x => x.id === p.id) + 1} of ${sib.length}` : '', o && p.carrier && 'by ' + p.carrier].filter(Boolean).join(', ');
+  const when = d && !p.confirm && p.status !== 'delivered' && (p.far || p.why || !o) ? (p.track_deadline && p.track_date ? 'by ' : '') + day(d) : '';
+  const moved = !p.confirm && p.track_date && p.est_to && p.track_date !== p.est_to ? `The store first said ${day(p.est_to)}` : '', want = !p.confirm && wantsNumber(p), more = needs(o).map(k => NEED[k]).filter(Boolean);
+  return `<div class="row ${p.why || bad ? 'hot' : ''}"><button class="open" data-open="${o ? o.id : ''}" data-pack="${p.id}">${tile(o)}<span class="tx">
+    <span class="t">${esc(title)}</span><span class="m">${esc(meta)}</span>
+    ${p.confirm ? `<span class="m">Received ${day(sib.map(x => x.received_at).sort().pop())}</span>` : `<span class="tr">${track(AT[p.status], STEPS[AT[p.status]] + (when ? ', ' + when : ''), bad)}</span>`}
+    ${p.why ? `<span class="m say">${esc(p.why)}</span>` : ''}${p.last_event && !p.confirm && p.last_event !== 'USPS: on the way' ? `<span class="m ${bad ? 'say' : ''}">${esc(p.last_event)}${p.last_event_at ? ', ' + esc(p.last_event_at) : ''}</span>` : ''}${moved ? `<span class="m">${esc(moved)}</span>` : ''}
+    ${p.miss ? `<span class="m say">Add ${esc(more.join(', '))}</span>` : ''}${gap(o) ? `<span class="m say">Amounts are off by ${usd(Math.abs(gap(o).off))}</span>` : ''}</span></button>
+    ${p.confirm ? `<div class="pair"><button class="btn got main" data-act="done" data-id="${o.id}" aria-label="All good: ${esc(title)}">All good</button><button class="btn got" data-act="wrong" data-id="${o.id}" aria-label="Report a problem: ${esc(title)}">Problem</button></div>` : p.miss ? `<button class="btn got" data-act="edit" data-id="${o.id}">Add</button>` : p.id && !p.noGot && (o || p.label) ? check(`data-got="${p.id}"`, 'Mark received: ' + title) : ''}
+    ${want ? `<div class="want"><span>No tracking number</span><button class="lnk" data-number="${o.id}">Add number</button><button class="lnk" data-skip="${p.id}">Ignore</button></div>` : ''}</div>`;
+}
+// The week as a shelf: one box for each package, stacked on the day it is due
+function shelf(g) {
+  const T = P.today(), cols = [...Array(8)].map((_, i) => ({ d: P.addDays(T, i), k: 10 + i, n: 0, hot: 0 })), later = { k: 20, n: 0, hot: 0 };
+  for (const x of g) { const c = x.k === 20 ? later : cols.find(c => c.k === x.k); if (c) { c.n = x.list.length; c.hot = x.list.filter(troubled).length; c.key = x.key; } }
+  const all = cols.reduce((a, c) => a + c.n, 0) + later.n; if (!all) return '';
+  const box = (c, label, full) => `<button class="col ${c.k === 10 ? 'now' : ''}" ${c.n ? `data-jump="${esc(c.key)}"` : 'disabled'} aria-label="${esc(full)}: ${c.n} package${c.n === 1 ? '' : 's'}"><span class="stack">${c.n > 6 ? `<b>${c.n}</b>` : ''}${[...Array(Math.min(c.n, 6))].map((_, i) => `<i class="${i < c.hot ? 'hot' : ''}"></i>`).join('')}</span><span class="cd">${label}</span></button>`;
+  const near = cols.find(c => c.n), says = near ? `${near.n} ${near.k === 10 ? 'due today' : near.k === 11 ? 'due tomorrow' : 'due ' + day(near.d, { weekday: 'long' })}` : `Next one ${day(due(g.find(x => x.k === 20).list[0]))}`;
+  return `<section class="shelf" aria-label="Packages by day"><h1>${says}${all > (near ? near.n : 0) ? `<span>${near ? `${all - near.n} more after that` : `${all} on the way`}</span>` : ''}</h1><div class="cols">${cols.map(c => box(c, `${day(c.d, { weekday: 'short' })}<b>${+c.d.slice(8)}</b>`, day(c.d, { weekday: 'long', month: 'long', day: 'numeric' }))).join('')}${box(later, 'Later<b>+</b>', 'More than a week away')}</div></section>`;
 }
 function vBoard() {
-  const g = boardGroups();
-  return `${S.unread.length ? `<button class="btn" data-tab="add" style="width:100%;margin-bottom:8px">${S.unread.length} email${S.unread.length > 1 ? 's' : ''} couldn't be read</button>` : ''}
-  ${g.length ? g.map(x => `<h2 class="${x.cls === 'alert' ? 'alert' : ''}">${esc(x.title)} <small>${esc(x.sub)}</small></h2><div class="list">${x.list.map(packRow).join('')}</div>`).join('')
+  const g = boardGroups(), shut = [20, 21, 22];
+  return `${shelf(g)}${S.unread.length ? `<button class="bar-note" data-tab="add">${S.unread.length} email${S.unread.length > 1 ? 's' : ''} couldn't be read</button>` : ''}
+  ${g.length ? g.map(x => fold(x.key, x.title, x.sub, `<div class="list">${x.list.map(p => packRow(x.k >= 20 ? { ...p, far: true } : p)).join('')}</div>`, { shut: shut.includes(x.k), cls: x.cls, count: x.list.length })).join('')
     : `<div class="empty"><p>Nothing on the way.</p><button class="btn main" data-tab="add">Add an order</button></div>`}`;
 }
 
@@ -159,7 +180,6 @@ function priceHit(o) {
   if (k === 'custom') { let a = amount(S.min), b = amount(S.max); if (a != null && b != null && a > b) [a, b] = [b, a]; return (a == null || t >= a) && (b == null || t <= b); }
   const [a, b] = k.split('-'); return t >= Number(a) && (!b || t < Number(b));
 }
-const priceTag = o => o.total == null ? '<span class="amt none">No price</span>' : `<span class="amt">${Number(o.total) === 0 ? 'Free' : usd(o.total)}</span>`;
 // Sorting. Orders missing the thing being sorted by always go last; ties go newest first.
 const SORTS = [['new', 'Newest first'], ['old', 'Oldest first'], ['high', 'Price: high to low'], ['low', 'Price: low to high'], ['store', 'Store: A to Z'], ['item', 'Item: A to Z']];
 const text = (a, b) => a.localeCompare(b, 'en', { sensitivity: 'base', numeric: true });
@@ -185,29 +205,40 @@ function found() {
   return S.orders.filter(o => {
     if (!storeHit(o, S.store) || !priceHit(o)) return false;
     if (S.status === 'details') { if (!flagged(o)) return false; }
+    else if (S.status === 'active') { if (orderState(o) === 'done') return false; }
     else if (S.status && orderState(o) !== S.status) return false;
     if (!words.length) return true;
     const hay = [o.store, o.order_number, o.title, o.items, o.seller, o.buyer, o.notes, o.total, full(o.purchase_date), o.purchase_date, ...(o.payments || []).map(p => p.method + ' ' + p.amount + ' ' + (p.last4 || '')), ...packsOf(o).map(p => p.tracking + ' ' + p.label)].join(' ').toLowerCase().replace(/[\u2018\u2019]/g, "'");
     return words.every(w => hay.includes(w));
   }).sort((a, b) => SORT[S.sort](a, b) || newest(a, b));
 }
+const orderRow = o => {
+  const st = orderState(o), ps = packsOf(o), open = ps.filter(p => !p.received_at), p = open.sort((a, b) => AT[a.status] - AT[b.status])[0], d = p && due(p), bad = open.some(troubled);
+  const state = st === 'open' && p ? track(AT[p.status], STEPS[AT[p.status]] + (d ? `, ${p.track_deadline && p.track_date ? 'by ' : ''}${day(d, { month: 'short', day: 'numeric' })}` : ''), bad) : `<span class="tag ${STATE[st][0]}">${STATE[st][1]}</span>`;
+  const more = needs(o).map(k => NEED[k]).filter(Boolean), g = gap(o);
+  return `<div class="row ${more.length || bad ? 'hot' : ''}"><button class="open" data-open="${o.id}">${tile(o)}<span class="tx"><span class="t">${esc(o.title || o.store + ' order')}</span><span class="m">${esc([o.store, full(o.purchase_date), S.members.length > 1 && o.buyer].filter(Boolean).join(', '))}</span>
+    <span class="tr">${state}</span>${bad ? `<span class="m say">${esc(open.find(troubled).last_event)}</span>` : ''}${more.length ? `<span class="m say">Needs ${esc(more.join(', '))}</span>` : ''}${g ? `<span class="m say">Amounts are off by ${usd(Math.abs(g.off))}</span>` : ''}</span></button>${o.total == null ? '' : `<span class="amt">${Number(o.total) === 0 ? 'Free' : usd(o.total)}</span>`}</div>`;
+};
 function results() {
-  const f = found(), sum = f.reduce((a, o) => a + P.cents(o.flag === 'canceled' ? 0 : o.total), 0) / 100;
-  const np = f.filter(o => o.total == null).length;
-  return `<p class="muted small">${f.length} order${f.length === 1 ? '' : 's'} · ${usd(sum)}${np && S.price !== 'none' ? ` · ${np} without a price` : ''}</p>` + (f.length ? `<div class="list">${f.slice(0, S.more).map(o => {
-    const st = STATE[orderState(o)];
-    return `<div class="row"><button class="open" data-open="${o.id}"><div class="t">${esc(o.title || o.store + ' order')}</div><div class="m">${esc([o.store, full(o.purchase_date), o.buyer].filter(Boolean).join(' · '))}</div>
-      <div class="tags"><span class="tag ${st[0]}">${st[1]}</span>${needs(o).length ? '<span class="tag warn">Needs details</span>' : ''}${gap(o) ? `<span class="tag warn">Off by ${usd(Math.abs(gap(o).off))}</span>` : ''}</div></button>${priceTag(o)}</div>`;
-  }).join('')}</div>${f.length > S.more ? '<div class="acts"><button class="btn" data-act="more">Show more</button></div>' : ''}` : '<p class="empty">No orders match.</p>');
+  const f = found(), n = f.length, show = f.slice(0, S.more);
+  // A search looks at open orders first, and says so when the match is in a finished one
+  let past = ''; if (S.status === 'active' && (S.q.trim() || S.store)) { S.status = 'done'; const c = found().length; S.status = 'active'; if (c) past = `<button class="bar-note" data-act="past">Show ${c} completed match${c === 1 ? '' : 'es'} too</button>`; }
+  let body = '';
+  if (S.sort === 'new' || S.sort === 'old') {
+    const by = new Map(), total = new Map(), key = o => (o.purchase_date || '').slice(0, 7); f.forEach(o => total.set(key(o), (total.get(key(o)) || 0) + 1)); show.forEach(o => { const k = key(o); by.has(k) ? by.get(k).push(o) : by.set(k, [o]); });
+    body = [...by].map(([k, l]) => fold('month-' + k, k ? day(k + '-01', { month: 'long', year: 'numeric' }) : 'No purchase date', '', `<div class="list">${l.map(orderRow).join('')}</div>`, { count: total.get(k) })).join('');
+  } else body = `<div class="list">${show.map(orderRow).join('')}</div>`;
+  return past + (n ? `${(body.match(/<details/g) || []).length === 1 ? '' : `<p class="muted small num">${n} order${n === 1 ? '' : 's'}</p>`}${body}${n > S.more ? '<div class="acts"><button class="btn" data-act="more">Show more</button></div>' : ''}` : past ? '' : `<p class="empty">${S.status === 'active' && !S.q.trim() && !S.price ? 'Everything is completed.' : 'No orders match.'}</p>`);
 }
 function vAll() {
-  const n = {}; S.orders.forEach(o => { const k = orderState(o); n[k] = (n[k] || 0) + 1; }); const d = S.orders.filter(flagged).length;
+  const n = {}; S.orders.forEach(o => { const k = orderState(o); n[k] = (n[k] || 0) + 1; }); const d = S.orders.filter(flagged).length, opt = (k, v, on) => `<option value="${k}" ${k === on ? 'selected' : ''}>${v}</option>`;
   return `<div class="filters"><input type="search" id="q" placeholder="Search items, numbers, notes" aria-label="Search orders" value="${esc(S.q)}">
+    <select id="ft" aria-label="Status">${opt('active', `Not completed (${S.orders.length - (n.done || 0)})`, S.status)}${opt('', `All orders (${S.orders.length})`, S.status)}${Object.entries(STATE).map(([k, v]) => opt(k, `${v[1]} (${n[k] || 0})`, S.status)).join('')}${d || S.status === 'details' ? opt('details', `Missing details (${d})`, S.status) : ''}</select></div>
+    <details class="sec plain" data-fold="filters" ${(folds.filters ?? false) || S.store || S.price || S.sort !== 'new' ? 'open' : ''}><summary><span class="st">Sort and filter</span></summary><div class="filters three">
     <div class="combo"><input type="search" id="fs" placeholder="All stores" aria-label="Store" role="combobox" aria-expanded="false" aria-controls="fsl" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(S.store)}"><div id="fsl" role="listbox" aria-label="Stores" hidden></div></div>
-    <select id="ft" aria-label="Status"><option value="">Any status</option>${Object.entries(STATE).map(([k, v]) => `<option value="${k}" ${k === S.status ? 'selected' : ''}>${v[1]} (${n[k] || 0})</option>`).join('')}${d || S.status === 'details' ? `<option value="details" ${S.status === 'details' ? 'selected' : ''}>Needs details (${d})</option>` : ''}</select>
-    <select id="fp" aria-label="Price"><option value="">Any price</option>${[...BANDS, ['custom', 'Choose a range…'], ['free', `Free (${S.orders.filter(o => o.total != null && Number(o.total) === 0).length})`], ['none', `No price (${S.orders.filter(o => o.total == null).length})`]].map(([k, v]) => `<option value="${k}" ${k === S.price ? 'selected' : ''}>${v}</option>`).join('')}</select>
-    <select id="fo" aria-label="Sort by">${SORTS.map(([k, v]) => `<option value="${k}" ${k === S.sort ? 'selected' : ''}>${v}</option>`).join('')}</select>
-    <div id="range" class="range" ${S.price === 'custom' ? '' : 'hidden'}><input id="pmin" inputmode="decimal" placeholder="From $" aria-label="Lowest price" value="${esc(S.min)}"><span>to</span><input id="pmax" inputmode="decimal" placeholder="To $" aria-label="Highest price" value="${esc(S.max)}"></div></div><div id="res">${results()}</div>`;
+    <select id="fp" aria-label="Price">${opt('', 'Any price', S.price)}${[...BANDS, ['custom', 'Choose a range…'], ['free', 'Free'], ['none', 'No price']].map(([k, v]) => opt(k, v, S.price)).join('')}</select>
+    <select id="fo" aria-label="Sort by">${SORTS.map(([k, v]) => opt(k, v, S.sort)).join('')}</select>
+    <div id="range" class="range" ${S.price === 'custom' ? '' : 'hidden'}><input id="pmin" inputmode="decimal" placeholder="From $" aria-label="Lowest price" value="${esc(S.min)}"><span>to</span><input id="pmax" inputmode="decimal" placeholder="To $" aria-label="Highest price" value="${esc(S.max)}"></div></div></details><div id="res">${results()}</div>`;
 }
 
 /* ---------- add ---------- */
@@ -215,18 +246,18 @@ const MAIL = { saved: 'Added', updated: 'Updated', unmatched: 'Package with no o
 const gmailLink = t => (t.match(/https:\/\/mail(?:-settings)?\.google\.com\/mail\/[^\s<>"')]+/) || [''])[0];
 function vMail() {
   if (!S.inbox) return '';
-  return `<div class="card"><h2>Forward it</h2><p class="muted small">Forward an order or shipping email to this address from one of your own.</p>
+  return `<details class="card" data-fold="fwd" ${folds.fwd ?? true ? 'open' : ''}><summary>Forward it</summary><p class="muted small">Forward an order or shipping email to this address from one of your own.</p>
     <div class="acts" style="align-items:center"><b>${esc(S.inbox)}</b><button class="btn" data-act="copyinbox">Copy</button></div>
     <p class="muted small" style="margin-bottom:0">Yours: ${esc((S.me.emails || []).join(', ') || 'none yet')}. Change these under More, People.</p>
-    ${S.mail.length ? `<details style="margin-top:8px"><summary>Emails received</summary>${S.mail.map(m => `<p class="small"><b>${MAIL[m.result] || esc(m.result)}</b>${m.detail ? ': ' + esc(m.detail) : ''}<br><span class="muted">${esc(m.subject || 'No subject')}, ${new Date(m.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>${m.order_id ? `<br><button class="btn" data-open="${m.order_id}" style="margin-top:6px">Open order</button>` : ['unread', 'held', 'unmatched'].includes(m.result) ? `<br><button class="btn" data-reread="${esc(m.id)}" style="margin-top:6px">Read again</button>` : ''}</p>`).join('')}</details>` : ''}</div>`;
+    ${S.mail.length ? `<details style="margin-top:8px"><summary>Emails received</summary>${S.mail.map(m => `<p class="small"><b>${MAIL[m.result] || esc(m.result)}</b>${m.detail ? ': ' + esc(m.detail) : ''}<br><span class="muted">${esc(m.subject || 'No subject')}, ${new Date(m.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>${m.order_id ? `<br><button class="btn" data-open="${m.order_id}" style="margin-top:6px">Open order</button>` : ['unread', 'held', 'unmatched'].includes(m.result) ? `<br><button class="btn" data-reread="${esc(m.id)}" style="margin-top:6px">Read again</button>` : ''}</p>`).join('')}</details>` : ''}</details>`;
 }
 function vAdd() {
-  return `${vMail()}<div class="card"><h2>Paste it in</h2><p class="muted small">An order email, a shipping email, a tracking number, or the text of a tracking page. Several emails at once is fine.</p>
+  return `${vMail()}<details class="card" data-fold="paste" ${folds.paste ?? true ? 'open' : ''}><summary>Paste it in</summary><p class="muted small">An order email, a shipping email, a tracking number, or the text of a tracking page. Several emails at once is fine.</p>
     <label for="paste">Text<textarea class="big" id="paste"></textarea></label>
     <div class="acts"><button class="btn main" data-act="read">Read it</button><label class="btn" style="margin:0">From a screenshot<input type="file" id="shot" accept="image/*" multiple hidden></label><button class="btn" data-act="blank">Type it in</button></div>
-    <p class="muted small" id="shotmsg">Screenshots are read on this device and never uploaded.</p></div>
-  ${S.unread.length ? `<h2>Couldn't read <small>Copy the report to Claude to get these fixed</small></h2><div class="list">${S.unread.map(u => `<div class="row"><div class="open"><div class="t">${esc(u.reason)}</div><div class="m">${esc(u.body.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 2).join(' ').slice(0, 130))}</div>
-    <div class="acts" style="margin-bottom:0">${/^Gmail wants/.test(u.reason) && gmailLink(u.body) ? `<a class="btn main" href="${esc(gmailLink(u.body))}" target="_blank" rel="noopener noreferrer">Open the Gmail link</a>` : ''}<button class="btn" data-copy="${u.id}">Copy report</button><button class="btn" data-again="${u.id}">Try again</button><button class="btn bad" data-drop="${u.id}">Remove</button></div></div></div>`).join('')}</div>` : ''}`;
+    <p class="muted small" id="shotmsg">Screenshots are read on this device and never uploaded.</p></details>
+  ${S.unread.length ? fold('unread', "Couldn't read", 'Copy the report to Claude to get these fixed', `<div class="list">${S.unread.map(u => `<div class="row"><div class="open"><div class="t">${esc(u.reason)}</div><div class="m">${esc(u.body.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 2).join(' ').slice(0, 130))}</div>
+    <div class="acts" style="margin-bottom:0">${/^Gmail wants/.test(u.reason) && gmailLink(u.body) ? `<a class="btn main" href="${esc(gmailLink(u.body))}" target="_blank" rel="noopener noreferrer">Open the Gmail link</a>` : ''}<button class="btn" data-copy="${u.id}">Copy report</button><button class="btn" data-again="${u.id}">Try again</button><button class="btn bad" data-drop="${u.id}">Remove</button></div></div></div>`).join('')}</div>`, { count: S.unread.length, cls: 'alert' }) : ''}`;
 }
 async function readText(text) {
   if (!text.trim()) return toast('Paste something first.');
@@ -338,12 +369,12 @@ function viewSheet(id) {
   const g = gap(o), todo = needs(o).map(k => NEED[k]).filter(Boolean), dl = (k, v) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '';
   const st = orderState(o), B = (act, label, main) => `<button class="btn ${main ? 'main' : ''}" data-act="${act}" data-id="${o.id}">${label}</button>`;
   const step = { open: B('wrong', "Something's wrong"), received: '<p>You have this. Is everything OK with it?</p>' + B('done', 'All good, complete it', 1) + B('wrong', "Something's wrong"), issue: B('done', 'Resolved, complete it', 1) + B('wrong', 'Update'), refund: B('refunded', 'Refund received', 1) + B('done', 'Resolved, complete it') + B('wrong', 'Update'), done: B('reopen', 'Reopen'), canceled: B('reopen', 'Reopen') }[st];
-  openSheet(o.title || o.store + ' order', `<div class="step"><span class="tag ${STATE[st][0]}">${STATE[st][1]}${st === 'done' ? ' ' + full(o.completed_at) : ''}</span><div class="acts">${step}</div></div>${todo.length ? `<div class="note">Still needs ${esc(todo.join(' and '))}. Tap Edit to add it.</div>` : ''}
+  openSheet(o.title || o.store + ' order', `<div class="step"><span class="tag ${STATE[st][0]}">${STATE[st][1]}${st === 'done' ? ' ' + full(o.completed_at) : ''}</span><div class="acts">${step}</div></div>${todo.length ? `<div class="note">Still needs ${esc(todo.join(' and '))}. <div class="acts" style="margin-bottom:0"><button class="btn" data-act="edit" data-id="${o.id}">Add it</button><button class="btn" data-act="nomore" data-id="${o.id}">That's all I have</button></div></div>` : ''}
     ${g ? `<div class="note">${esc(gapText(g))}<label>What explains it?<input id="gapnote" placeholder="Discount the email left out"></label><div class="acts" style="margin-bottom:0"><button class="btn" data-act="cleargap" data-id="${o.id}">Clear warning</button></div></div>` : ''}
-    <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', o.total == null ? 'No price recorded' : Number(o.total) === 0 ? 'Free' : usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>
     ${packsOf(o).map((p, i, a) => `<fieldset><legend>${esc(a.length > 1 ? p.label || 'Package ' + (i + 1) : 'Delivery')}</legend><dl>${dl('Status', p.received_at ? 'Received ' + full(p.received_at) : { ordered: 'Not shipped yet', shipped: 'On the way', out: 'Out for delivery', delivered: 'Delivered' }[p.status])}${dl("Store's estimate", p.est_to ? (p.est_from && p.est_from !== p.est_to ? day(p.est_from) + ' – ' : '') + day(p.est_to) : '')}${dl('Tracking says', p.track_date ? (p.track_deadline ? 'by ' : '') + day(p.track_date) : '')}${dl('Latest', [p.last_event, p.last_event_at].filter(Boolean).join(', '))}${dl('Tracking', p.tracking ? [p.carrier, p.tracking].filter(Boolean).join(' ') : '')}</dl>
       ${p.tracking || p.received_at ? '' : `<label>Tracking number<textarea class="one" rows="1" id="tn-${p.id}" autocapitalize="characters" autocomplete="off" spellcheck="false"></textarea></label><p class="small muted" style="margin:-6px 0 0">You can also paste everything from the tracking page.</p>`}
-      <div class="acts">${p.received_at ? `<button class="btn" data-ungot="${p.id}">Not received</button>` : `${p.tracking ? '' : `<button class="btn main" data-track="${p.id}">Save tracking</button>`}<button class="btn ${p.tracking ? 'main' : ''}" data-got="${p.id}">Received</button>`}${p.tracking ? `<a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a>` : ''}${p.tracking && p.carrier === 'SpeedX' && !p.received_at ? `<button class="btn" data-check="${p.id}">Check now</button>` : ''}</div></fieldset>`).join('')}`,
+      <div class="acts">${p.received_at ? `<button class="btn" data-ungot="${p.id}">Not received</button>` : `${p.tracking ? '' : `<button class="btn main" data-track="${p.id}">Save tracking</button>`}<button class="btn ${p.tracking ? 'main' : ''}" data-got="${p.id}">Received</button>`}${p.tracking ? `<a class="btn" target="_blank" rel="noopener" href="${esc(P.trackLink(p.carrier, p.tracking))}">Track it</a>` : ''}${p.tracking && p.carrier === 'SpeedX' && !p.received_at ? `<button class="btn" data-check="${p.id}">Check now</button>` : ''}</div></fieldset>`).join('')}
+    <dl>${dl('Store', o.store)}${dl('Order number', o.order_number)}${dl('Bought', full(o.purchase_date))}${dl('Total', o.total == null ? 'No price recorded' : Number(o.total) === 0 ? 'Free' : usd(o.total))}${dl('Paid with', (o.payments || []).map(p => `${p.method}${p.last4 ? ' …' + p.last4 : ''} ${usd(p.amount)}`).join('\n'))}${(o.charges || []).length ? dl('Receipt', o.charges.map(c => `${c.label} ${usd(c.amount)}`).join('\n')) : ''}${dl('Difference', o.mismatch_note)}${dl('Items', o.items)}${dl('Seller', o.seller)}${dl('Bought by', o.buyer)}${dl('Refund', usd(o.refund_amount))}${dl('Return by', full(o.return_by))}${dl('Notes', o.notes)}</dl>`,
     `<button class="btn bad" data-act="delorder" data-id="${o.id}">Delete</button><button class="btn main" data-act="edit" data-id="${o.id}">Edit</button>`);
 }
 function wrongSheet(o) {
@@ -418,10 +449,10 @@ function vMore() {
   const owner = S.me.role === 'owner';
   return `${vTidy()}<details class="card"><summary>Import from Reminders</summary><p class="muted small">Paste the text from your Reminders export, or choose the file. You'll see a count before anything is saved, and orders you already have are only filled in, never doubled.</p>
     <label for="rem">Reminders text<textarea id="rem"></textarea></label><div class="acts"><button class="btn main" data-act="remcheck">Check it</button><label class="btn" style="margin:0">Choose a file<input type="file" id="remfile" accept=".txt,text/plain" hidden></label></div><div id="remout"></div></details>
-  <div class="card"><h2>People</h2>${S.members.map(m => `<p><b>${esc(m.name || 'No name')}</b>${m.user_id === S.user.id ? ' (you)' : ''}<br><span class="muted small">${esc((m.emails || []).join(', '))}</span>${owner && m.role !== 'owner' ? `<br><button class="btn bad" data-remove="${m.user_id}" style="margin-top:6px">Remove</button>` : ''}</p>`).join('')}
+  <details class="card" data-fold="people" ${folds.people ?? true ? 'open' : ''}><summary>People</summary>${S.members.map(m => `<p><b>${esc(m.name || 'No name')}</b>${m.user_id === S.user.id ? ' (you)' : ''}<br><span class="muted small">${esc((m.emails || []).join(', '))}</span>${owner && m.role !== 'owner' ? `<br><button class="btn bad" data-remove="${m.user_id}" style="margin-top:6px">Remove</button>` : ''}</p>`).join('')}
     <label>Your name<input id="myname" value="${esc(S.me.name)}"></label><label>Email addresses you order with <span class="hint">separated by commas</span><input id="myemails" autocapitalize="off" value="${esc((S.me.emails || []).join(', '))}"></label>
-    <div class="acts"><button class="btn" data-act="saveme">Save</button>${owner ? '<button class="btn" data-act="invite">Invite someone</button>' : ''}</div><div id="inv"></div></div>
-  <div class="card"><h2>Your data</h2><div class="acts"><button class="btn" data-act="backup">Download everything</button><button class="btn" data-act="signout">Sign out</button></div></div>`;
+    <div class="acts"><button class="btn" data-act="saveme">Save</button>${owner ? '<button class="btn" data-act="invite">Invite someone</button>' : ''}</div><div id="inv"></div></details>
+  <details class="card" data-fold="data" ${folds.data ?? true ? 'open' : ''}><summary>Your data</summary><div class="acts"><button class="btn" data-act="backup">Download everything</button><button class="btn" data-act="signout">Sign out</button></div></details>`;
 }
 // Re-sort orders that came from Reminders: numbers into the number field, updates into notes, bundled orders into their own
 function tidyPlan() {
@@ -527,6 +558,8 @@ function render() {
 }
 async function copy(t) { try { await navigator.clipboard.writeText(t); toast('Copied'); } catch { openSheet('Copy this', `<textarea class="big" readonly>${esc(t)}</textarea>`); $('textarea', sheet).select(); } }
 const ACT = {
+  past: () => { S.status = ''; $('#ft').value = ''; $('#res').innerHTML = results(); },
+  nomore: async b => { const o = S.orders.find(x => x.id === b.dataset.id); await setOrder(o.id, { todo: ['ok'] }, "OK, it won't ask again"); },
   close: () => { S.queue = []; closeSheet(); render(); }, back: b => { closeSheet(); }, skip: () => next(),
   read: () => readText($('#paste').value), blank: () => { S.queue = []; editSheet(P.base('', null, P.today()), null, 'manual'); },
   more: () => { S.more += 100; $('#res').innerHTML = results(); }, edit: b => editSheet(S.orders.find(o => o.id === b.dataset.id), b.dataset.id), save: () => S.onSave && S.onSave(),
@@ -545,6 +578,10 @@ const ACT = {
   backup: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify({ orders: S.orders, packages: S.packages }, null, 1)], { type: 'application/json' })); a.download = `orders-${P.today()}.json`; a.click(); },
   signout: async () => { try { localStorage.removeItem(cacheKey()); } catch { } await sb.auth.signOut(); location.reload(); }, reload: () => location.reload()
 };
+document.addEventListener('click', e => {
+  const s = e.target.closest('summary'), t = s && s.parentElement; if (!t || !t.dataset.fold) return;
+  folds[t.dataset.fold] = !t.open; try { const keep = Object.entries(folds).filter(([k]) => !/^board-\d{4}-/.test(k) || k.slice(6) >= P.today()); localStorage.setItem('orders-folds', JSON.stringify(Object.fromEntries(keep))); } catch { /* remembered until the page closes */ }
+});
 document.addEventListener('click', async e => {
   const b = e.target.closest('button,[data-auth],[data-act]'); if (!b) return; const d = b.dataset;
   if (d.auth) {
@@ -558,6 +595,7 @@ document.addEventListener('click', async e => {
   if (d.pack) return looseSheet(S.packages.find(p => p.id === d.pack));
   const run = async fn => { b.disabled = true; try { await fn(); } catch (err) { toast(friendly(err)); } finally { b.disabled = false; } };
   if (d.act && ACT[d.act]) { if (b.tagName === 'A') e.preventDefault(); return run(() => ACT[d.act](b)); }
+  if (d.jump) { const t = $(`details[data-fold="${d.jump}"]`); if (t) { t.open = true; folds[d.jump] = true; t.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion:reduce)').matches ? 'auto' : 'smooth', block: 'start' }); $('summary', t).focus({ preventScroll: true }); } return; }
   if (d.number) { viewSheet(d.number); const t = $('textarea.one', sheet); if (t) { t.scrollIntoView({ block: 'center' }); t.focus(); } return; }
   if (d.skip) return run(async () => { await must(sb.from('ord_packages').update({ track_skip: true }).eq('id', d.skip)); await refresh(); toast("OK, it won't ask again for this one."); });
   if (d.check) return run(async () => {
