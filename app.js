@@ -250,9 +250,9 @@ const MAIL = { saved: 'Added', updated: 'Updated', unmatched: 'Package with no o
 const gmailLink = t => (t.match(/https:\/\/mail(?:-settings)?\.google\.com\/mail\/[^\s<>"')]+/) || [''])[0];
 function vMail() {
   if (!S.inbox) return '';
-  return `<details class="card" data-fold="fwd" ${folds.fwd ?? true ? 'open' : ''}><summary>Forward it</summary><p class="muted small">Forward an order or shipping email to this address from one of your own.</p>
+  return `<details class="card" data-fold="fwd" ${folds.fwd ?? true ? 'open' : ''}><summary>Forward it</summary><p class="muted small">Forward an order or shipping email to this address.</p>
     <div class="acts" style="align-items:center"><b>${esc(S.inbox)}</b><button class="btn" data-act="copyinbox">Copy</button></div>
-    <p class="muted small" style="margin-bottom:0">Yours: ${esc((S.me.emails || []).join(', ') || 'none yet')}. Change these under More, People.</p>
+    <p class="muted small" style="margin-bottom:0">You forward from: ${esc((S.me.emails || []).join(', ') || 'no address added yet')}. Change this under More, People.</p>
     ${S.mail.length ? `<details style="margin-top:8px"><summary>Emails received</summary>${S.mail.map(m => `<p class="small"><b>${MAIL[m.result] || esc(m.result)}</b>${m.detail ? ': ' + esc(m.detail) : ''}<br><span class="muted">${esc(m.subject || 'No subject')}, ${new Date(m.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>${m.order_id ? `<br><button class="btn" data-open="${m.order_id}" style="margin-top:6px">Open order</button>` : ['unread', 'held', 'unmatched'].includes(m.result) ? `<br><button class="btn" data-reread="${esc(m.id)}" style="margin-top:6px">Read again</button>` : ''}</p>`).join('')}</details>` : ''}</details>`;
 }
 function vAdd() {
@@ -454,7 +454,7 @@ function vMore() {
   return `${vTidy()}<details class="card"><summary>Import from Reminders</summary><p class="muted small">Paste the text from your Reminders export, or choose the file. You'll see a count before anything is saved, and orders you already have are only filled in, never doubled.</p>
     <label for="rem">Reminders text<textarea id="rem"></textarea></label><div class="acts"><button class="btn main" data-act="remcheck">Check it</button><label class="btn" style="margin:0">Choose a file<input type="file" id="remfile" accept=".txt,text/plain" hidden></label></div><div id="remout"></div></details>
   <details class="card" data-fold="people" ${folds.people ?? true ? 'open' : ''}><summary>People</summary>${S.members.map(m => `<p><b>${esc(m.name || 'No name')}</b>${m.user_id === S.user.id ? ' (you)' : ''}<br><span class="muted small">${esc((m.emails || []).join(', '))}</span>${owner && m.role !== 'owner' ? `<br><button class="btn bad" data-remove="${m.user_id}" style="margin-top:6px">Remove</button>` : ''}</p>`).join('')}
-    <label>Your name<input id="myname" value="${esc(S.me.name)}"></label><label>Email addresses you order with <span class="hint">separated by commas</span><input id="myemails" autocapitalize="off" value="${esc((S.me.emails || []).join(', '))}"></label>
+    <label>Your name<input id="myname" value="${esc(S.me.name)}"></label><label>Email addresses you forward from <span class="hint">separated by commas. Mail from any other address is held for you to check.</span><input id="myemails" autocapitalize="off" value="${esc((S.me.emails || []).join(', '))}"></label>
     <div class="acts"><button class="btn" data-act="saveme">Save</button>${owner ? '<button class="btn" data-act="invite">Invite someone</button>' : ''}</div><div id="inv"></div></details>
   <details class="card" data-fold="data" ${folds.data ?? true ? 'open' : ''}><summary>Your data</summary><div class="acts"><button class="btn" data-act="backup">Download everything</button><button class="btn" data-act="signout">Sign out</button></div></details>`;
 }
