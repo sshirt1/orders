@@ -168,6 +168,31 @@ revoke all on public.ord_mail from anon, authenticated;
 grant select on public.ord_mail to authenticated;
 create policy "household mail" on public.ord_mail for select to authenticated using (household_id = (select ord_private.my_household()));
 
+-- devices that asked for notifications, and keys only the server can read
+create table public.ord_push (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.ord_members(user_id) on delete cascade,
+  household_id uuid not null references public.ord_households(id) on delete cascade,
+  endpoint text not null unique,
+  p256dh text not null,
+  auth text not null,
+  wants text[] not null default '{delivered,problem}',
+  created_at timestamptz not null default now()
+);
+create index ord_push_household on public.ord_push(household_id);
+create index ord_push_user on public.ord_push(user_id);
+alter table public.ord_push enable row level security;
+revoke all on public.ord_push from anon, authenticated;
+grant select, insert, update, delete on public.ord_push to authenticated;
+grant select, delete on public.ord_push to service_role;
+create policy "my devices" on public.ord_push for all to authenticated using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()) and household_id = (select ord_private.my_household()));
+create table public.ord_keys (name text primary key, value jsonb not null);
+alter table public.ord_keys enable row level security;
+revoke all on public.ord_keys from anon, authenticated;
+grant select, insert on public.ord_keys to service_role;
+insert into public.ord_keys values ('cron', jsonb_build_object('token', replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '')));
+-- with pg_cron and pg_net: call orders-track every two hours in the daytime with the header x-cron set to that token
+
 -- what the orders-inbox function may do; it runs as service_role
 grant select on public.ord_members, public.ord_households to service_role;
 grant select, insert, update, delete on public.ord_orders, public.ord_mail to service_role;

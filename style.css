@@ -166,3 +166,6 @@ textarea.one{min-height:48px;height:48px;resize:none}
 @media (prefers-reduced-motion:reduce){.sec>summary::after{transition:none}}
 .fresh{display:flex;align-items:center;justify-content:space-between;gap:10px;border-top:1px solid color-mix(in srgb,var(--on-shelf) 16%,transparent);margin:8px 6px 0;padding-top:6px;font-size:15px;color:var(--shelf-muted)}
 .fresh button{border:0;background:none;color:var(--on-shelf);font-weight:600;min-height:44px;padding:8px 0 8px 12px;text-decoration:underline;text-underline-offset:3px}.fresh button:disabled{opacity:.6;text-decoration:none}
+.tick{display:flex;align-items:center;gap:12px;font-size:16px;margin:0;min-height:44px}.tick input{width:22px;height:22px;min-height:0;margin:0;flex:none;accent-color:var(--brand)}
+@media (min-width:641px){.bar{max-width:none;display:grid;grid-template-columns:1fr auto 1fr;padding:8px 24px}.bar #state{justify-self:end;margin:0}}
+.brand{cursor:default;user-select:none}

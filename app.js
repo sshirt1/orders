@@ -31,9 +31,12 @@ async function load() {
     if (!c) throw e;
     Object.assign(S, c, { stale: true });
   }
-  $('#state').textContent = S.stale ? 'Offline copy' : '';
+  $('#state').textContent = S.stale ? 'Offline copy' : ''; badge();
 }
 async function refresh() { await load(); render(); }
+// The number on the app's icon: packages marked delivered plus received orders still to confirm
+const toConfirm = () => boardGroups().filter(g => g.k === 2 || g.k === 3).reduce((n, g) => n + g.list.length, 0);
+function badge() { if (!navigator.setAppBadge || !S.me) return; const n = toConfirm(); (n ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => { }); }
 const orderOf = p => S.orders.find(o => o.id === p.order_id);
 const packsOf = o => S.packages.filter(p => p.order_id === o.id).sort((a, b) => a.created_at < b.created_at ? -1 : 1);
 const names = () => [...new Set([...S.members.map(m => m.name), ...S.orders.map(o => o.buyer)].filter(Boolean))];
@@ -448,10 +451,38 @@ function looseSheet(p) {
   };
 }
 
+/* ---------- notifications ---------- */
+const WANTS = [['delivered', 'Delivered'], ['out', 'Out for delivery'], ['problem', 'A delivery problem']];
+const installed = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches, apple = /iPhone|iPad/.test(navigator.userAgent) || (/Mac/.test(navigator.platform) && navigator.maxTouchPoints > 1);
+const canPush = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+async function myDevice() { if (!canPush()) return null; const r = await navigator.serviceWorker.getRegistration(), s = r && await r.pushManager.getSubscription(); return s ? (await must(sb.from('ord_push').select('*').eq('endpoint', s.endpoint)))[0] || null : null; }
+async function showPush() {
+  const el = $('#push'); if (!el) return; let d = null; try { d = await myDevice(); } catch { /* shown as off */ }
+  if (!el.isConnected) return;
+  if (d && Notification.permission === 'granted') el.innerHTML = `<p class="muted small">On for this device. Tell me about:</p>${WANTS.map(([k, v]) => `<label class="tick"><input type="checkbox" data-want="${k}" ${d.wants.includes(k) ? 'checked' : ''}>${v}</label>`).join('')}<div class="acts"><button class="btn" data-act="pushtest">Send a test</button><button class="btn" data-act="pushoff">Turn off</button></div>`;
+  else if (apple && !installed()) el.innerHTML = '<p>On an iPhone or iPad, add Orders to your Home Screen first:</p><ol class="small"><li>Open this page in Safari and tap Share.</li><li>Tap Add to Home Screen, then Add.</li><li>Open Orders from the new icon and sign in.</li><li>Come back here to turn on notifications.</li></ol>';
+  else if (!canPush()) el.innerHTML = "<p>This browser can't show notifications from Orders. On a phone, add it to your Home Screen and open it from there.</p>";
+  else if (Notification.permission === 'denied') el.innerHTML = "<p>Notifications are blocked for Orders on this device. Allow them in your device's notification settings, then come back here.</p>";
+  else el.innerHTML = `<p>Get told when a package is delivered or has a problem, even when Orders is closed.${navigator.setAppBadge ? ' The icon also shows how many things you need to check off.' : ''}</p><div class="acts"><button class="btn main" data-act="pushon">Turn on notifications</button></div>`;
+}
+async function pushOn() {
+  if (await Notification.requestPermission() !== 'granted') { await showPush(); return toast('Notifications were not allowed.'); }
+  const { data, error } = await sb.functions.invoke('orders-push', { body: {} }); if (error || !data.key) throw new Error("Couldn't reach the server. Try again in a minute.");
+  const reg = await navigator.serviceWorker.ready, key = Uint8Array.from(atob(data.key.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)), old = await reg.pushManager.getSubscription(); if (old) await old.unsubscribe();
+  const s = (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key })).toJSON();
+  await must(sb.from('ord_push').insert({ user_id: S.user.id, household_id: S.me.household_id, endpoint: s.endpoint, p256dh: s.keys.p256dh, auth: s.keys.auth }));
+  await showPush(); badge(); toast('Notifications are on');
+}
+async function pushOff() {
+  const r = await navigator.serviceWorker.getRegistration(), s = r && await r.pushManager.getSubscription();
+  if (s) { await must(sb.from('ord_push').delete().eq('endpoint', s.endpoint)); await s.unsubscribe(); }
+}
+
 /* ---------- more: import, people, backup ---------- */
 function vMore() {
   const owner = S.me.role === 'owner';
-  return `${vTidy()}<details class="card"><summary>Import from Reminders</summary><p class="muted small">Paste the text from your Reminders export, or choose the file. You'll see a count before anything is saved, and orders you already have are only filled in, never doubled.</p>
+  setTimeout(showPush);
+  return `<details class="card" data-fold="push" ${folds.push ?? true ? 'open' : ''}><summary>Notifications</summary><div id="push"><p class="muted small">Checking this device…</p></div></details>${vTidy()}<details class="card"><summary>Import from Reminders</summary><p class="muted small">Paste the text from your Reminders export, or choose the file. You'll see a count before anything is saved, and orders you already have are only filled in, never doubled.</p>
     <label for="rem">Reminders text<textarea id="rem"></textarea></label><div class="acts"><button class="btn main" data-act="remcheck">Check it</button><label class="btn" style="margin:0">Choose a file<input type="file" id="remfile" accept=".txt,text/plain" hidden></label></div><div id="remout"></div></details>
   <details class="card" data-fold="people" ${folds.people ?? true ? 'open' : ''}><summary>People</summary>${S.members.map(m => `<p><b>${esc(m.name || 'No name')}</b>${m.user_id === S.user.id ? ' (you)' : ''}<br><span class="muted small">${esc((m.emails || []).join(', '))}</span>${owner && m.role !== 'owner' ? `<br><button class="btn bad" data-remove="${m.user_id}" style="margin-top:6px">Remove</button>` : ''}</p>`).join('')}
     <label>Your name<input id="myname" value="${esc(S.me.name)}"></label><label>Email addresses you forward from <span class="hint">separated by commas. Mail from any other address is held for you to check.</span><input id="myemails" autocapitalize="off" value="${esc((S.me.emails || []).join(', '))}"></label>
@@ -562,6 +593,8 @@ function render() {
 }
 async function copy(t) { try { await navigator.clipboard.writeText(t); toast('Copied'); } catch { openSheet('Copy this', `<textarea class="big" readonly>${esc(t)}</textarea>`); $('textarea', sheet).select(); } }
 const ACT = {
+  pushon: () => pushOn(), pushoff: async () => { await pushOff(); await showPush(); toast('Notifications are off on this device'); },
+  pushtest: async () => { const { data, error } = await sb.functions.invoke('orders-push', { body: { test: true } }); toast(!error && (data.results || []).includes('sent') ? 'Sent. It should show up in a few seconds.' : "The test couldn't be sent. Turn notifications off and on, then try again."); },
   checkall: () => checkAll(),
   past: () => { S.status = ''; $('#ft').value = ''; $('#res').innerHTML = results(); },
   nomore: async b => { const o = S.orders.find(x => x.id === b.dataset.id); await setOrder(o.id, { todo: ['ok'] }, "OK, it won't ask again"); },
@@ -581,7 +614,7 @@ const ACT = {
   saveme: async () => { await must(sb.from('ord_members').update({ name: $('#myname').value.trim(), emails: $('#myemails').value.toLowerCase().split(/[,\s]+/).filter(x => x.includes('@')) }).eq('user_id', S.user.id)); await refresh(); toast('Saved'); },
   invite: async () => { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', c = [...crypto.getRandomValues(new Uint32Array(10))].map(n => a[n % a.length]).join(''); await must(sb.from('ord_invites').insert({ code: c, household_id: S.me.household_id })); $('#inv').innerHTML = `<div class="note info">Invite code: <b>${c}</b><br>Works once, for 7 days. They open this site, create an account, then enter it.</div>`; },
   backup: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify({ orders: S.orders, packages: S.packages }, null, 1)], { type: 'application/json' })); a.download = `orders-${P.today()}.json`; a.click(); },
-  signout: async () => { try { localStorage.removeItem(cacheKey()); } catch { } await sb.auth.signOut(); location.reload(); }, reload: () => location.reload()
+  signout: async () => { try { await pushOff(); } catch { /* the device may be offline */ } navigator.clearAppBadge && navigator.clearAppBadge().catch(() => { }); try { localStorage.removeItem(cacheKey()); } catch { } await sb.auth.signOut(); location.reload(); }, reload: () => location.reload()
 };
 document.addEventListener('click', e => {
   const s = e.target.closest('summary'), t = s && s.parentElement; if (!t || !t.dataset.fold) return;
@@ -636,6 +669,7 @@ document.addEventListener('change', async e => {
   const t = e.target;
   if (t.id === 'fp') { S.price = t.value; S.more = 60; $('#range').hidden = t.value !== 'custom'; $('#res').innerHTML = results(); if (t.value === 'custom') $('#pmin').focus(); }
   if (t.id === 'fo') { S.sort = t.value; S.more = 60; $('#res').innerHTML = results(); }
+  if (t.dataset.want) { const on = $$('[data-want]').filter(x => x.checked).map(x => x.dataset.want); navigator.serviceWorker.getRegistration().then(r => r.pushManager.getSubscription()).then(s => must(sb.from('ord_push').update({ wants: on }).eq('endpoint', s.endpoint))).then(() => toast('Saved')).catch(e => { toast(friendly(e)); showPush(); }); return; }
   if (t.id === 'ft') { S.status = t.value; $('#res').innerHTML = results(); }
   if (t.id === 'shot' && t.files.length) { await readShots([...t.files]); t.value = ''; }
   if (t.id === 'remfile' && t.files[0]) { $('#rem').value = await t.files[0].text(); remCheck(); }
@@ -655,6 +689,7 @@ const idle = () => !sheet.open && !['INPUT', 'TEXTAREA', 'SELECT'].includes(docu
 addEventListener('focus', () => { if (S.me && Date.now() - (S.at || 0) > 30000 && idle()) refresh().catch(() => { }); });
 // While the page stays open, keep it current without anyone touching it
 setInterval(() => { if (S.me && !document.hidden && !S.busy && idle() && S.tab === 'board') refresh().then(autoTrack).catch(() => { }); }, 5 * 60000);
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => { if (e.data === 'board' && S.me) { S.tab = 'board'; refresh().catch(() => { }); } });
 addEventListener('online', () => { if (S.me && idle()) refresh().catch(() => { }); });
 // Pick up new versions by itself: reload when nothing is being typed, otherwise offer a button
 if ('serviceWorker' in navigator && isSecureContext) {

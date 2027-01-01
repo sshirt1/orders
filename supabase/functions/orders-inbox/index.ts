@@ -3,6 +3,7 @@
 // Needs two secrets: RESEND_API_KEY and RESEND_WEBHOOK_SECRET.
 // deno-lint-ignore-file no-explicit-any
 import '../../../parse.js';
+import { news, tell } from '../_shared/push.ts';
 (globalThis as any).ORD_TZ = 'America/Chicago';
 const P = (globalThis as any).OrderParse;
 const env = (k: string) => Deno.env.get(k) || '';
@@ -73,12 +74,12 @@ async function addOrder(H: string, buyer: string, o: any) {
   catch (e) { await db(`ord_orders?id=eq.${row.id}`, 'DELETE'); throw e; }
   return row;
 }
-async function saveOrder(H: string, buyer: string, o: any) {
+async function saveOrder(H: string, buyer: string, o: any, told: any[]) {
   const old = o.order_number && await findOrder(H, o.store, o.order_number);
   if (!old) { const row = await addOrder(H, buyer, o); return { result: 'saved', detail: row.title, order_id: row.id }; }
   const ch = P.merge(old, { ...o, buyer }); if (Object.keys(ch).length) await db(`ord_orders?id=eq.${old.id}`, 'PATCH', ch);
-  const { updates, inserts } = old.completed_at ? { updates: [], inserts: [] } : P.mergePacks(await packs(H, old.id), o.packages || []);
-  for (const [id, u] of updates) await db(`ord_packages?id=eq.${id}`, 'PATCH', u);
+  const mine = await packs(H, old.id), { updates, inserts } = old.completed_at ? { updates: [], inserts: [] } : P.mergePacks(mine, o.packages || []);
+  for (const [id, u] of updates) { await db(`ord_packages?id=eq.${id}`, 'PATCH', u); told.push(news(mine.find((p: any) => p.id === id), u, old.title)); }
   for (const a of inserts) await db('ord_packages', 'POST', { ...P.pack({}), ...pick(a, K), order_id: old.id, household_id: H });
   return { result: 'updated', detail: ch.title || old.title, order_id: old.id };
 }
@@ -90,7 +91,7 @@ function change(was: any, a: any) {
   if (RANK[a.status] > RANK[was.status]) u.status = a.status;
   return u;
 }
-async function savePackage(H: string, buyer: string, r: any, mail: string) {
+async function savePackage(H: string, buyer: string, r: any, mail: string, told: any[]) {
   const a = r.pkg, known = a.tracking && (await db(`ord_packages?household_id=eq.${H}&tracking=eq.${encodeURIComponent(a.tracking)}&select=*`))[0];
   if (known?.received_at) return { result: 'ignored', detail: known.label || known.tracking, order_id: known.order_id || null };
   let to = known || null, order = r.order_number ? await findOrder(H, r.store, r.order_number) : null;
@@ -113,6 +114,7 @@ async function savePackage(H: string, buyer: string, r: any, mail: string) {
   if (to) {
     const u = change(to, a); if (Object.keys(u).length) await db(`ord_packages?id=eq.${to.id}`, 'PATCH', u);
     const o = order || (to.order_id && (await db(`ord_orders?id=eq.${to.order_id}&select=id,title`))[0]);
+    told.push(news(to, u, o?.title || to.label || `${a.carrier || 'A'} package${a.tracking ? ' ending ' + a.tracking.slice(-4) : ''}`));
     return { result: o || to.label || !item ? 'updated' : 'unmatched', detail: o?.title || to.label || r.item || a.tracking || '', order_id: o?.id || null };
   }
   if (r.order_number && r.store) { const row = await addOrder(H, buyer, { ...P.base(r.store, r.order_number, null), title: `${r.store} order`, todo: ['items', 'payment', 'date'], packages: [a] }); return { result: 'saved', detail: row.title, order_id: row.id }; }
@@ -143,15 +145,17 @@ async function handle(id: string) {
       if (n < 200) await keep(H, gmail ? 'Gmail wants you to confirm forwarding. Open the link in this email.' : `Held: ${addr || 'the sender'} isn't on your list. If it's yours, add it under More, People, then tap Try again.`, `Subject: ${subject}\n${text}`, gmail, id);
       await finish({ result: 'held', detail: addr }); return 'held';
     }
-    let last: any = null; const usps: string[] = [];
+    const told: any[] = []; let last: any = null; const usps: string[] = [];
     for (const r of reads) {
-      if (r.type === 'orders') for (const o of r.orders) last = await saveOrder(H, me.name, o);
-      else if (r.type === 'package') { last = await savePackage(H, me.name, r, id); if (r.digest) usps.push(last.result); }
+      if (r.type === 'orders') for (const o of r.orders) last = await saveOrder(H, me.name, o, told);
+      else if (r.type === 'package') { last = await savePackage(H, me.name, r, id, told); if (r.digest) usps.push(last.result); }
       else { await keep(H, r.reason, `Subject: ${subject}\n${r.raw || text}`, false, id); last = { result: 'unread', detail: r.reason }; }
     }
     if (usps.length) { const n = usps.filter(x => x === 'unmatched').length; last = { result: 'updated', detail: `${usps.length} USPS package${usps.length > 1 ? 's' : ''}${n ? `, ${n} not matched to an order yet` : ''}`, order_id: null }; }
     if (!last) last = { result: 'ignored', detail: 'No packages listed', order_id: null };
-    await finish(last); return last.result;
+    await finish(last);
+    const sent = P.sentOn(text); if (!sent || P.daysBetween(sent, P.today()) <= 1) await tell(db, H, told.filter(Boolean)); // old emails update quietly
+    return last.result;
   } catch (e) { await db(`ord_mail?id=eq.${encodeURIComponent(id)}`, 'DELETE').catch(() => {}); throw e; }
 }
 
